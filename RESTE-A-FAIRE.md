@@ -22,10 +22,10 @@ Questions à trancher pendant le brainstorm :
 
 ## Déploiement et vérifications
 
-- Déployer sur le VPS derrière le nginx de l'hôte, app sur 127.0.0.1:8780 (README), puis ajouter le connecteur dans claude.ai et faire le test d'acceptation (docs/CONNECTEUR.md). Pas encore fait.
+- Déployé le 14 décembre 2026 sur le VPS (jarvis), derrière le nginx de l'hôte : https://eat-sleep-repeat-api.lemonjuice.app (app sur 127.0.0.1:8780, webhook de déploiement sur 127.0.0.1:8781). Reste : ajouter le connecteur dans claude.ai et faire le test d'acceptation (docs/CONNECTEUR.md).
 - Vérifier que claude.ai propose bien l'authentification par en-tête pour un connecteur personnalisé (lu dans la doc, pas vu dans l'interface).
 - CI : verte au premier push sur GitHub (14 décembre 2026).
-- Déploiement automatique par webhook GitHub (modèle de free-poker-planning), écrit le 14 décembre 2026, jamais exécuté. Le modèle SSH a été abandonné : le pare-feu Hetzner ne laisse pas passer SSH depuis GitHub. À faire : mise en place sur le VPS (README, « Déploiement automatique »), webhook GitHub, puis un push de test. Nettoyage du modèle SSH : secrets `DEPLOY_*` et variable `DEPLOY_ENABLED` sur GitHub, ligne `github-actions eat-sleep-repeat` dans `authorized_keys`.
+- Déploiement automatique par webhook GitHub (modèle de free-poker-planning), mis en place sur le VPS et dans GitHub le 14 décembre 2026 (webhook « Workflow runs »). Le modèle SSH a été abandonné : le pare-feu Hetzner ne laisse pas passer SSH depuis GitHub. Nettoyage du modèle SSH : secrets `DEPLOY_*` et variable `DEPLOY_ENABLED` sur GitHub, ligne `github-actions eat-sleep-repeat` dans `authorized_keys`.
 - Mettre en place une copie des sauvegardes hors du VPS.
 
 ## Données à fournir par Denis
