@@ -13,6 +13,8 @@ import { getMissingData } from '../src/services/analysis.js';
 import { upsertNight } from '../src/services/daily.js';
 import { addDays, today } from '../src/time.js';
 import { auth, testApp } from './helpers.js';
+import { googleSettingsFrom, loadConfig } from '../src/config.js';
+import { envelopePoints } from '../src/google/client.js';
 
 const app = testApp();
 const ctx = scriptCtx('test');
@@ -128,6 +130,25 @@ describe('conversion Google Health -> nuits', () => {
     expect(patch.light_min).toBeUndefined();
     expect(patch.awake_count).toBeUndefined();
     expect(patch.time_in_bed_min).toBe(458);
+  });
+});
+
+describe('configuration', () => {
+  const base = { DATABASE_URL: 'postgres://x', API_TOKENS: 'a'.repeat(40), MCP_TOKENS: 'b'.repeat(40) };
+  it('variables Google vides (ce que passe Compose) : configuration valide, import inerte', () => {
+    const c = loadConfig({ ...base, GOOGLE_CLIENT_ID: '', GOOGLE_CLIENT_SECRET: '', GOOGLE_TOKEN_KEY: '' });
+    expect(googleSettingsFrom(c)).toBeNull();
+  });
+  it('variables Google incomplètes ou clé invalide : refus au démarrage', () => {
+    expect(() => loadConfig({ ...base, GOOGLE_CLIENT_ID: 'id' })).toThrow(/toutes les trois/);
+    expect(() => loadConfig({ ...base, GOOGLE_CLIENT_ID: 'id', GOOGLE_CLIENT_SECRET: 's', GOOGLE_TOKEN_KEY: 'court' })).toThrow(/32 octets/);
+    const ok = loadConfig({ ...base, GOOGLE_CLIENT_ID: 'id', GOOGLE_CLIENT_SECRET: 's', GOOGLE_TOKEN_KEY: KEY_HEX });
+    expect(googleSettingsFrom(ok)!.tokenKey).toHaveLength(32);
+  });
+  it('réponse Google : page vide sans clé acceptée, liste sous une clé inconnue refusée', () => {
+    expect(envelopePoints({}, 'sleep')).toEqual([]);
+    expect(envelopePoints({ dataPoints: [{ a: 1 }] }, 'sleep')).toEqual([{ a: 1 }]);
+    expect(() => envelopePoints({ reconciledPoints: [{ a: 1 }] }, 'sleep')).toThrow(/forme de réponse inconnue/);
   });
 });
 
@@ -278,11 +299,23 @@ describe('synchronisation Google Health', () => {
     expect(JSON.stringify(row)).not.toMatch(/refresh-rotated|access-2/);
     expect(decryptSecret(row!.refresh_token_enc, parseTokenKey(KEY_HEX))).toBe('refresh-rotated');
 
-    // Rejouer : idempotent, et le jeton d'accès encore valide évite un nouveau renouvellement.
+    // Rejouer sans changement : aucune écriture (ni audit, ni horodatage), pas de nouveau renouvellement.
+    const auditCount = async () => ((await query<{ n: number }>('SELECT count(*)::int AS n FROM audit_log'))[0]!).n;
+    const before = await auditCount();
+    const recordedBefore = (await query<{ recorded_at: string }>('SELECT recorded_at FROM nights'))[0]!.recorded_at;
     const again = await syncGoogleHealth(ctx, { days: 3 });
-    expect(again.nights_written).toBe(1);
+    expect(again).toMatchObject({ nights_written: 0, nights_unchanged: 1 });
+    expect(await auditCount()).toBe(before);
+    expect((await query<{ recorded_at: string }>('SELECT recorded_at FROM nights'))[0]!.recorded_at).toBe(recordedBefore);
     expect(stub.tokenCalls).toHaveLength(1);
     expect((await query('SELECT * FROM nights')).length).toBe(1);
+
+    // Une valeur qui change chez Google : seul ce champ est réécrit.
+    (stub.points['daily-resting-heart-rate']![0] as { dailyRestingHeartRate: { beatsPerMinute: string } }).dailyRestingHeartRate.beatsPerMinute = '56';
+    const changed = await syncGoogleHealth(ctx, { days: 3 });
+    expect(changed).toMatchObject({ nights_written: 1, nights_unchanged: 0 });
+    const [lastAudit] = await query<{ payload: Record<string, unknown> }>('SELECT payload FROM audit_log ORDER BY id DESC LIMIT 1');
+    expect(lastAudit!.payload).toEqual({ resting_hr: 56, source: 'import_health' });
 
     const status = await request(app).get('/api/v1/google/status').set(auth);
     expect(status.body).toMatchObject({ configured: true, authorized: true, status: 'ok', last_sync_nights: 1 });
@@ -307,6 +340,28 @@ describe('synchronisation Google Health', () => {
     stub.refreshError = null;
     await storeAuthorization({ access_token: 'access-9', refresh_token: 'refresh-9', expires_in: 0 });
     expect((await getGoogleStatus()).status).toBe('ok');
+  });
+
+  it("jeton d'accès refusé avant son expiration : un renouvellement forcé, puis succès", async () => {
+    configureGoogle(settingsFor(stub));
+    const wake = addDays(today(), -1);
+    stub.points = { sleep: [sleepPoint(wake)], ...dailyPoints(wake) };
+    // access-1 encore valide une heure, mais le faux Google n'accepte que access-2.
+    await storeAuthorization({ access_token: 'access-1', refresh_token: 'refresh-1', expires_in: 3600 });
+    const r = await syncGoogleHealth(ctx, { days: 3 });
+    expect(r.nights_written).toBe(1);
+    expect(stub.tokenCalls).toHaveLength(1);
+    expect((await getGoogleStatus()).status).toBe('ok');
+  });
+
+  it("secret client refusé : erreur de configuration, pas une réautorisation", async () => {
+    configureGoogle(settingsFor(stub));
+    stub.refreshError = 'invalid_client';
+    await storeAuthorization({ access_token: 'access-1', refresh_token: 'refresh-1', expires_in: 0 });
+    const res = await request(app).post('/api/v1/google/sync').set(auth).send({});
+    expect(res.status).toBe(502);
+    expect(res.body.detail).toContain('GOOGLE_CLIENT_SECRET');
+    expect((await getGoogleStatus()).status).toBe('error');
   });
 
   it("jamais autorisé : 409 avec la marche à suivre", async () => {

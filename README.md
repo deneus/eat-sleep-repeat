@@ -241,7 +241,7 @@ Les nuits viennent de deux sources : l'import Google Health (automatique, ci-des
 
 ### Import Google Health (automatique)
 
-Le serveur lit lui-même l'API Google Health v4, sans passer par le téléphone ni par Personal-GoogleHealth. Toutes les `GOOGLE_SYNC_INTERVAL_MIN` minutes (60 par défaut), il relit les `GOOGLE_SYNC_DAYS` dernières nuits (10 par défaut) : un passage manqué (serveur arrêté, montre synchronisée tard) est rattrapé au suivant, et rejouer une nuit la met à jour sans doublon. `sync_google_health` (MCP) ou `POST /google/sync` forcent une relecture.
+Le serveur lit lui-même l'API Google Health v4, sans passer par le téléphone ni par Personal-GoogleHealth. Toutes les `GOOGLE_SYNC_INTERVAL_MIN` minutes (60 par défaut), il relit les `GOOGLE_SYNC_DAYS` dernières nuits (10 par défaut) : un passage manqué (serveur arrêté, montre synchronisée tard) est rattrapé au suivant, et rejouer une nuit la met à jour sans doublon ; une nuit identique à ce qui est stocké n'est pas réécrite (ni audit, ni horodatage), et seuls les champs qui changent le sont. `sync_google_health` (MCP) ou `POST /google/sync` forcent une relecture.
 
 | Donnée Google | Champ de la nuit |
 |---|---|

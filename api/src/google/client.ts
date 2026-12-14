@@ -86,7 +86,12 @@ async function tokenRequest(s: GoogleSettings, params: Record<string, string>): 
   const b = (body ?? {}) as Record<string, unknown>;
   if (status === 400 || status === 401) {
     const detail = safeDetail(body, `HTTP ${status}`);
-    if (b.error === 'invalid_grant' || b.error === 'unauthorized_client' || status === 401) throw new GoogleReauthRequired(detail);
+    // Jeton de renouvellement refusé (révoqué, expiré) : seule une nouvelle autorisation répare.
+    if (b.error === 'invalid_grant') throw new GoogleReauthRequired(detail);
+    // Client refusé : identifiant ou secret faux, à corriger dans .env, pas une réautorisation.
+    if (b.error === 'invalid_client' || b.error === 'unauthorized_client') {
+      throw new GoogleApiError(status, `${detail} : vérifier GOOGLE_CLIENT_ID et GOOGLE_CLIENT_SECRET`);
+    }
     throw new GoogleApiError(status, detail);
   }
   if (status !== 200 || typeof b.access_token !== 'string') throw new GoogleApiError(status, safeDetail(body, 'réponse de jeton invalide'));
@@ -146,14 +151,30 @@ export async function fetchPoints(
     const { status, body } = await fetchJson(url.toString(), {
       headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' },
     });
-    if (status === 401) throw new GoogleReauthRequired('jeton d\'accès refusé');
+    // 401 : jeton d'accès refusé ; l'appelant renouvelle une fois puis réessaie.
     if (status !== 200) throw new GoogleApiError(status, `${type} : ${safeDetail(body, 'réponse inattendue')}`);
     const b = (body ?? {}) as Record<string, unknown>;
-    if (Array.isArray(b.dataPoints)) out.push(...(b.dataPoints as Record<string, unknown>[]));
+    out.push(...envelopePoints(b, type));
     pageToken = typeof b.nextPageToken === 'string' && b.nextPageToken ? b.nextPageToken : undefined;
     if (!pageToken) break;
   }
   return out;
+}
+
+const ENVELOPE_KEYS = ['dataPoints', 'rollupDataPoints', 'records'] as const;
+
+/**
+ * Points d'une page. Une page vide peut arriver sans aucune clé (JSON issu de protobuf : les listes
+ * vides sont omises). Une liste sous une clé inconnue, en revanche, est une forme de réponse que ce
+ * client ne sait pas lire : erreur plutôt que "zéro nuit" silencieux.
+ */
+export function envelopePoints(b: Record<string, unknown>, type: string): Record<string, unknown>[] {
+  for (const key of ENVELOPE_KEYS) {
+    if (Array.isArray(b[key])) return (b[key] as unknown[]).filter((x): x is Record<string, unknown> => x !== null && typeof x === 'object');
+  }
+  const unknown = Object.keys(b).filter((k) => Array.isArray(b[k]));
+  if (unknown.length) throw new GoogleApiError(200, `${type} : forme de réponse inconnue (listes : ${unknown.join(', ')})`);
+  return [];
 }
 
 export async function fetchAll(s: GoogleSettings, accessToken: string, from: string, toExclusive: string): Promise<GooglePoints> {

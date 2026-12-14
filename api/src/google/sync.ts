@@ -8,9 +8,9 @@ import { query } from '../db.js';
 import { AppError } from '../errors.js';
 import { upsertNight } from '../services/daily.js';
 import { addDays, today } from '../time.js';
-import { GoogleReauthRequired, fetchAll, refreshAccessToken, type TokenResponse } from './client.js';
+import { GoogleApiError, GoogleReauthRequired, fetchAll, refreshAccessToken, type TokenResponse } from './client.js';
 import { decryptSecret, encryptSecret } from './crypto.js';
-import { toNightPatches } from './mapping.js';
+import { toNightPatches, type GoogleNightPatch } from './mapping.js';
 import { getGoogleSettings, type GoogleSettings } from './settings.js';
 
 interface AuthRow {
@@ -79,9 +79,9 @@ function requireSettings(): GoogleSettings {
 }
 
 /** Jeton d'accès valide encore au moins 5 minutes, renouvelé si besoin (rotation du jeton de renouvellement gérée). */
-async function accessToken(s: GoogleSettings, row: AuthRow): Promise<string> {
+async function accessToken(s: GoogleSettings, row: AuthRow, force = false): Promise<string> {
   const expires = row.access_expires_at ? Date.parse(row.access_expires_at) : 0;
-  if (row.access_token_enc && expires - Date.now() > 5 * 60_000) return decryptSecret(row.access_token_enc, s.tokenKey);
+  if (!force && row.access_token_enc && expires - Date.now() > 5 * 60_000) return decryptSecret(row.access_token_enc, s.tokenKey);
   const refreshed = await refreshAccessToken(s, decryptSecret(row.refresh_token_enc!, s.tokenKey));
   await query(
     `UPDATE google_auth SET access_token_enc = $1, access_expires_at = now() + make_interval(secs => $2),
@@ -103,7 +103,10 @@ export const GoogleSyncInput = z.strictObject({
 export interface SyncResult {
   from: string;
   to: string;
+  /** Nuits où au moins un champ a changé. */
   nights_written: number;
+  /** Nuits relues mais identiques : aucune écriture (l'horodatage et la provenance de la ligne restent). */
+  nights_unchanged: number;
   wake_dates: string[];
   errors: { wake_date: string; error: string }[];
 }
@@ -130,14 +133,30 @@ async function doSync(ctx: Ctx, input: unknown): Promise<SyncResult> {
   const from = addDays(to, -((days ?? s.syncDays) - 1));
   await query('UPDATE google_auth SET last_sync_at = now() WHERE id = 1');
   try {
-    const token = await accessToken(s, row);
-    const points = await fetchAll(s, token, from, addDays(to, 1));
+    let points;
+    try {
+      points = await fetchAll(s, await accessToken(s, row), from, addDays(to, 1));
+    } catch (err) {
+      // Jeton d'accès refusé (révoqué avant son expiration) : un renouvellement forcé, une seule fois.
+      if (!(err instanceof GoogleApiError && err.status === 401)) throw err;
+      points = await fetchAll(s, await accessToken(s, row, true), from, addDays(to, 1));
+    }
     const patches = toNightPatches(points);
-    const result: SyncResult = { from, to, nights_written: 0, wake_dates: [], errors: [] };
+    const existing = new Map(
+      (await query<Record<string, unknown>>('SELECT * FROM nights WHERE wake_date BETWEEN $1 AND $2 AND deleted_at IS NULL', [from, to])).map(
+        (n) => [String(n.wake_date), n],
+      ),
+    );
+    const result: SyncResult = { from, to, nights_written: 0, nights_unchanged: 0, wake_dates: [], errors: [] };
     for (const [wake, patch] of [...patches].sort(([a], [b]) => a.localeCompare(b))) {
       if (wake < from || wake > to) continue;
+      const changes = changedFields(patch, existing.get(wake));
+      if (!changes) {
+        result.nights_unchanged++;
+        continue;
+      }
       try {
-        await upsertNight(ctx, wake, { ...patch, source: 'import_health' }, undefined, { timeSource: 'import' });
+        await upsertNight(ctx, wake, { ...changes, source: 'import_health' }, undefined, { timeSource: 'import' });
         result.nights_written++;
         result.wake_dates.push(wake);
       } catch (err) {
@@ -159,6 +178,21 @@ async function doSync(ctx: Ctx, input: unknown): Promise<SyncResult> {
     if (err instanceof AppError) throw err;
     throw new AppError(502, 'Échec de la synchronisation Google Health', (err as Error).message.slice(0, 500));
   }
+}
+
+/** Champs du patch qui diffèrent de la nuit stockée (instants comparés comme instants) ; null si aucun. */
+export function changedFields(patch: GoogleNightPatch, stored: Record<string, unknown> | undefined): GoogleNightPatch | null {
+  if (!stored) return Object.keys(patch).length ? patch : null;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(patch)) {
+    const cur = stored[k];
+    const same =
+      k === 'bedtime' || k === 'wake_time'
+        ? typeof cur === 'string' && Date.parse(cur) === Date.parse(String(v))
+        : cur !== null && cur !== undefined && Number(cur) === Number(v);
+    if (!same) out[k] = v;
+  }
+  return Object.keys(out).length ? (out as GoogleNightPatch) : null;
 }
 
 // ---------------------------------------------------------------------------
