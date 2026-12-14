@@ -92,22 +92,15 @@ Le journal d'audit enregistre l'empreinte courte du jeton utilisé (`mcp:1a2b3c4
 
 ## Filtrage réseau optionnel
 
-La documentation Anthropic publie les plages IP sortantes utilisées pour joindre les serveurs MCP : `160.79.104.0/21` et `153.61.208.0/20`. Elles sont partagées par tous les clients d'Anthropic : ce filtrage réduit le bruit (robots, scans) mais ne remplace pas le jeton. Pour l'activer, remplacer dans `deploy/Caddyfile` la ligne `@app path /health /api/v1/* /mcp` par :
+La documentation Anthropic publie les plages IP sortantes utilisées pour joindre les serveurs MCP : `160.79.104.0/21` et `153.61.208.0/20`. Elles sont partagées par tous les clients d'Anthropic : ce filtrage réduit le bruit (robots, scans) mais ne remplace pas le jeton. Pour l'activer, ajouter ces lignes dans le bloc `location = /mcp` du vhost nginx (`/etc/nginx/sites-available/eat-sleep-repeat` sur le VPS, et `deploy/nginx/eat-sleep-repeat.conf` dans le dépôt), puis `sudo nginx -t && sudo systemctl reload nginx` :
 
-```
-@mcp {
-	path /mcp
-	remote_ip 160.79.104.0/21 153.61.208.0/20
-}
-@app path /health /api/v1/*
-handle @mcp {
-	reverse_proxy app:3000 {
-		flush_interval -1
-	}
-}
+```nginx
+allow 160.79.104.0/21;
+allow 153.61.208.0/20;
+deny all;
 ```
 
-(en gardant le bloc `handle @app` existant). Vérifier les plages sur la page de la documentation avant d'activer : elles peuvent changer, et une plage obsolète coupe le connecteur.
+`/health` et `/api/v1/` restent ouverts (scripts d'import, future appli). Vérifier les plages sur la page de la documentation avant d'activer : elles peuvent changer, et une plage obsolète coupe le connecteur.
 
 ## Dépannage
 
@@ -115,6 +108,6 @@ handle @mcp {
 |---|---|
 | claude.ai indique une erreur d'authentification | Valeur de l'en-tête sans `Bearer `, jeton API au lieu du jeton MCP, ou espace en trop. `docker compose logs app \| grep '"path":"/mcp"'` montre les 401. |
 | 429 | Trop d'échecs d'authentification depuis la même IP (20 par 15 min par défaut). Attendre ou redémarrer `app`. |
-| Le connecteur ne liste aucun outil | Tester l'étape 1 (initialize) ; vérifier que Caddy transmet bien `/mcp`. |
-| Erreur de certificat | DNS du domaine, ports 80 et 443 ouverts, `docker compose logs caddy`. |
+| Le connecteur ne liste aucun outil | Tester l'étape 1 (initialize) ; vérifier que nginx relaie bien `/mcp` (`location = /mcp` du vhost) et que `curl -s http://127.0.0.1:8780/health` répond sur le VPS. |
+| Erreur de certificat | DNS du domaine, `sudo certbot certificates`, `sudo nginx -t`. |
 | Réponse trop volumineuse | Réduire la période ; `export_daily` pagine par 60 jours (`next_from`). |

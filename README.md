@@ -6,13 +6,13 @@ Backend auto-hébergé où Claude (depuis claude.ai) écrit et lit les repas, nu
 
 - **API REST** `/api/v1` : source de vérité, utilisable par des scripts d'import.
 - **Serveur MCP distant** `/mcp` (Streamable HTTP) : 25 outils pour claude.ai. Ajout du connecteur : voir [docs/CONNECTEUR.md](docs/CONNECTEUR.md).
-- PostgreSQL 19, Node.js 26 LTS, TypeScript, SDK MCP officiel v2, Caddy (HTTPS automatique), sauvegardes quotidiennes chiffrées avec age.
+- PostgreSQL 19, Node.js 26 LTS, TypeScript, SDK MCP officiel v2, sauvegardes quotidiennes chiffrées avec age. Le HTTPS est assuré par le nginx déjà installé sur l'hôte du VPS.
 
 ```
-claude.ai ──HTTPS──> Caddy ──> app (Node) ──> PostgreSQL
-                      │         ├─ /api/v1  (Bearer API_TOKENS)
-                      │         └─ /mcp     (Bearer MCP_TOKENS)
-scripts d'import ─────┘                     backup (pg_dump | age) -> ./backups
+claude.ai ──HTTPS──> nginx (hôte, :443) ──> 127.0.0.1:8780  app (Node) ──> PostgreSQL
+                      │                                      ├─ /api/v1  (Bearer API_TOKENS)
+                      │                                      └─ /mcp     (Bearer MCP_TOKENS)
+scripts d'import ─────┘                                      backup (pg_dump | age) -> ./backups
 ```
 
 L'API et le serveur MCP tournent dans le même processus et partagent la même couche de services (`api/src/services`) : mêmes validations, même journal d'audit. Les outils MCP appellent ces services directement au lieu de repasser par HTTP (la spécification prévoyait des appels à l'API REST ; le résultat est identique, sans un aller-retour réseau ni un second jeton).
@@ -24,10 +24,10 @@ eat-sleep-repeat/
 ├── api/            Backend : API REST + serveur MCP (Node/TypeScript), migrations SQL, tests, scripts (démo, purge, import, OpenAPI), Dockerfile
 ├── mobile-app/     Application mobile (pas encore commencée)
 ├── web/            Site ou application web (pas encore commencé)
-├── deploy/         Exploitation : Caddyfile, image de sauvegarde (backup/), script de déploiement
+├── deploy/         Exploitation : vhost nginx (nginx/), image de sauvegarde (backup/), script de déploiement
 ├── docs/           Documentation : ajout du connecteur claude.ai (CONNECTEUR.md)
 ├── scripts/        Scripts du dépôt : tests dans Docker, test sauvegarde -> restauration
-├── docker-compose.yml               Production (db, app, caddy, backup)
+├── docker-compose.yml               Production (db, app, backup)
 ├── docker-compose.test.yml          Base et conteneur de tests
 └── docker-compose.backup-test.yml   Test de bout en bout des sauvegardes
 ```
@@ -36,19 +36,33 @@ Les commandes `docker compose` et `sh scripts/...` se lancent depuis la racine. 
 
 ## Installation sur le VPS (Ubuntu)
 
-Prérequis : Docker Engine avec le plugin Compose, un nom de domaine dont l'enregistrement A/AAAA pointe vers le VPS, ports 80 et 443 ouverts (`sudo ufw allow 80,443/tcp && sudo ufw allow 443/udp`).
+Le VPS héberge déjà d'autres applications derrière un nginx installé sur l'hôte, qui possède les ports 80 et 443 et gère les certificats avec certbot. eat-sleep-repeat s'y branche comme les autres : l'app n'écoute que sur `127.0.0.1:8780`, nginx termine le TLS et relaie.
+
+Prérequis : Docker Engine avec le plugin Compose, nginx et certbot sur l'hôte, un nom de domaine dont l'enregistrement A/AAAA pointe vers le VPS, le port 8780 libre (`ss -ltn | grep 8780` ne doit rien afficher).
+
+Tout se fait en tant que `denis-deploy` (membre du groupe `docker`), sauf les commandes `sudo`.
+
+**1. Cloner avec une clé de lecture propre à ce dépôt.**
 
 ```sh
-git clone <dépôt> eat-sleep-repeat && cd eat-sleep-repeat
+ssh-keygen -t ed25519 -N '' -C 'vps lecture eat-sleep-repeat' -f ~/.ssh/esr_deploy_key
+cat ~/.ssh/esr_deploy_key.pub
+#   -> GitHub : deneus/eat-sleep-repeat > Settings > Deploy keys > Add deploy key, SANS « Allow write access »
+mkdir -p ~/application
+GIT_SSH_COMMAND="ssh -i ~/.ssh/esr_deploy_key -o IdentitiesOnly=yes" \
+  git clone git@github.com:deneus/eat-sleep-repeat.git ~/application/eat-sleep-repeat
+cd ~/application/eat-sleep-repeat
+git config core.sshCommand "ssh -i $HOME/.ssh/esr_deploy_key -o IdentitiesOnly=yes"
 cp .env.example .env
 chmod 600 .env
 ```
 
-Remplir `.env` :
+Pas de bloc `Host github.com` dans `~/.ssh/config` : sur un utilisateur partagé, il ferait passer les autres dépôts par cette clé et casserait leurs `git pull`. `core.sshCommand` limite la clé à ce clone. Si `github.com` n'est pas encore dans `~/.ssh/known_hosts`, comparer l'empreinte proposée à celles publiées par GitHub avant d'accepter.
+
+**2. Remplir `.env`** :
 
 | Variable | Rôle | Génération |
 |---|---|---|
-| `DOMAIN`, `ACME_EMAIL` | Domaine public, e-mail Let's Encrypt | |
 | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` | Base de données | `openssl rand -hex 32` pour le mot de passe |
 | `API_TOKENS` | Jeton(s) Bearer de l'API REST, séparés par des virgules | `openssl rand -base64 48 \| tr -d '\n=+/'` |
 | `MCP_TOKENS` | Jeton(s) Bearer du serveur MCP, différents de ceux de l'API | idem |
@@ -67,19 +81,31 @@ age-keygen -o journal-backup.key
 
 Garder `journal-backup.key` hors du VPS (gestionnaire de mots de passe + copie hors ligne). Sans elle, les sauvegardes sont illisibles : c'est voulu, un VPS compromis ne permet pas de lire l'historique.
 
-Démarrage :
+**3. Démarrer** :
 
 ```sh
 sudo install -d -o 70 -g 70 -m 700 backups   # uid 70 = postgres dans l'image de sauvegarde
-docker compose up -d --build
+docker compose up -d --build --wait
 docker compose ps
-docker compose logs -f app caddy             # Ctrl+C pour sortir
-curl -s https://$DOMAIN/health               # {"status":"ok"}
+curl -s http://127.0.0.1:8780/health         # {"status":"ok"}
 ```
+
+**4. Brancher nginx.** Le vhost `deploy/nginx/eat-sleep-repeat.conf` ne relaie que `/health`, `/api/v1/` et `/mcp` (tout le reste : 404), coupe la mise en tampon pour les flux MCP, accepte des envois de 12 Mo (imports) et remplace `X-Forwarded-For` par l'adresse réelle du client (l'app s'en sert pour limiter le débit par IP).
+
+```sh
+DOMAINE=journal.example.org   # votre domaine
+sed "s/DOMAINE/$DOMAINE/g" deploy/nginx/eat-sleep-repeat.conf | sudo tee /etc/nginx/sites-available/eat-sleep-repeat > /dev/null
+sudo ln -s /etc/nginx/sites-available/eat-sleep-repeat /etc/nginx/sites-enabled/eat-sleep-repeat
+sudo nginx -t && sudo systemctl reload nginx
+sudo certbot --nginx -d "$DOMAINE"   # ajoute le bloc 443, le certificat et la redirection HTTP -> HTTPS
+curl -s "https://$DOMAINE/health"    # {"status":"ok"}
+```
+
+nginx n'est pas géré par le dépôt : une modification de `deploy/nginx/eat-sleep-repeat.conf` se reporte à la main dans `/etc/nginx/sites-available/eat-sleep-repeat`. Ne pas relancer le `sed | tee` ci-dessus une fois certbot passé : il effacerait les lignes du certificat.
 
 Les migrations s'appliquent au démarrage de `app`. Les données PostgreSQL sont dans le volume nommé `eat-sleep-repeat_pgdata` : elles survivent à `docker compose down`, à un `kill` et aux redémarrages. Ne jamais lancer `docker compose down -v` (supprime les volumes).
 
-Mise à jour manuelle : `git pull && docker compose up -d --build` (ou `sh deploy/deploy.sh <sha>`, qui fait en plus une sauvegarde avant). Une fois le déploiement automatique en place, un push sur `main` suffit.
+Mise à jour manuelle : `git pull && docker compose up -d --build` (ou, après un `git fetch`, `sh deploy/deploy.sh $(git rev-parse origin/main)`, qui fait en plus une sauvegarde avant). Une fois le déploiement automatique en place, un push sur `main` suffit.
 
 ## Déploiement automatique (GitHub Actions -> VPS)
 
@@ -90,61 +116,45 @@ Après chaque push sur `main`, si les deux jobs de test passent, le job `deploy`
 - fait `git fetch` puis une **avance rapide** sur ce SHA : un vieux run relancé ne fait jamais revenir en arrière ;
 - lance une **sauvegarde chiffrée** si le service `backup` tourne (les migrations s'appliquent au démarrage de `app`) et annule le déploiement si elle échoue ;
 - lance `docker compose up -d --build --wait` : le job passe au rouge si les services ne sont pas sains en 180 s ;
-- ne touche jamais aux volumes (pas de `down -v`, pas de `prune --volumes`, pas de `git clean`).
+- vérifie `http://127.0.0.1:8780/health` ;
+- ne touche jamais aux volumes (pas de `down -v`, pas de `prune`, pas de `git clean`).
 
-Le job est **désactivé** tant que la variable de dépôt `DEPLOY_ENABLED` ne vaut pas `true` : la CI reste verte avant que le VPS existe.
+Le job est **désactivé** tant que la variable de dépôt `DEPLOY_ENABLED` ne vaut pas `true` : la CI reste verte avant que le VPS soit prêt.
 
-### Mise en place (une fois)
+### Mise en place (une fois, après l'installation ci-dessus)
 
-**1. Sur le VPS : un utilisateur dédié qui possède le dépôt.** Le groupe `docker` équivaut à root sur la machine : c'est pour ça que la clé de GitHub sera limitée à une seule commande (étape 3).
+Le groupe `docker` équivaut à root sur la machine : c'est pour ça que la clé confiée à GitHub est limitée à une seule commande (étape 2).
 
-```sh
-sudo adduser --disabled-password --gecos "" deploy
-sudo usermod -aG docker deploy
-sudo -iu deploy
-# Clé de lecture du dépôt GitHub (privé) depuis le VPS :
-ssh-keygen -t ed25519 -f ~/.ssh/github_read -N "" -C "vps lecture eat-sleep-repeat"
-cat ~/.ssh/github_read.pub
-#   -> GitHub : dépôt > Settings > Deploy keys > Add deploy key, sans « Allow write access »
-printf 'Host github.com\n  IdentityFile ~/.ssh/github_read\n  IdentitiesOnly yes\n' >> ~/.ssh/config
-chmod 600 ~/.ssh/config
-git clone git@github.com:deneus/eat-sleep-repeat.git   # accepter l'empreinte après l'avoir comparée à celles publiées par GitHub
-```
-
-Puis suivre « Installation sur le VPS » ci-dessus dans `/home/deploy/eat-sleep-repeat`, en tant que `deploy` (le `sudo install ... backups` se fait depuis votre compte admin).
-
-**2. Sur votre poste : la clé que GitHub Actions utilisera.**
+**1. Sur votre poste : la clé que GitHub Actions utilisera.**
 
 ```sh
-ssh-keygen -t ed25519 -f gha_deploy -N "" -C "github-actions eat-sleep-repeat"
+ssh-keygen -t ed25519 -f gha_deploy -N "" -C "github-actions eat-sleep-repeat"   # PowerShell : -N '""'
 ```
 
-**3. Sur le VPS : autoriser cette clé pour une seule commande.** Ajouter une ligne à `/home/deploy/.ssh/authorized_keys` (droits 600), avec le contenu de `gha_deploy.pub` :
+**2. Sur le VPS : autoriser cette clé pour une seule commande.** Ajouter une ligne au `~/.ssh/authorized_keys` de `denis-deploy` (droits 600) : le préfixe ci-dessous, suivi du contenu de `gha_deploy.pub`. Le chemin suppose que le home est `/home/denis-deploy` (vérifier avec `echo $HOME`).
 
 ```
-restrict,command="sh /home/deploy/eat-sleep-repeat/deploy/deploy.sh" ssh-ed25519 AAAA... github-actions eat-sleep-repeat
+restrict,command="sh /home/denis-deploy/application/eat-sleep-repeat/deploy/deploy.sh" ssh-ed25519 AAAA... github-actions eat-sleep-repeat
 ```
 
 `restrict` coupe le terminal, les redirections de ports et l'agent ; `command=` remplace toute commande envoyée par celle-ci (le SHA arrive dans `SSH_ORIGINAL_COMMAND`). Si le secret fuit, il permet seulement de redéployer un commit déjà présent sur `main`.
 
 Le port SSH doit rester joignable depuis Internet (les adresses des runners GitHub changent) : authentification par clé seulement (`PasswordAuthentication no` dans `sshd_config`).
 
-**4. Épingler la clé d'hôte du VPS.** Sur votre poste : `ssh-keyscan -t ed25519 <hôte> > known_hosts_vps` (ou `-p <port>` si le port n'est pas 22). Vérifier que `ssh-keygen -lf known_hosts_vps` affiche la même empreinte que `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` lancé sur le VPS.
+**3. Épingler la clé d'hôte du VPS.** Sur votre poste : `ssh-keyscan -t ed25519 <hôte> > known_hosts_vps` (ou `-p <port>` si le port n'est pas 22). Vérifier que `ssh-keygen -lf known_hosts_vps` affiche la même empreinte que `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` lancé sur le VPS.
 
-**5. Sur GitHub** (dépôt > Settings > Secrets and variables > Actions) :
+**4. Sur GitHub** (dépôt > Settings > Secrets and variables > Actions) :
 
 | Nom | Type | Valeur |
 |---|---|---|
 | `DEPLOY_SSH_KEY` | Secret | contenu de `gha_deploy` (clé **privée**) |
 | `DEPLOY_KNOWN_HOSTS` | Secret | contenu de `known_hosts_vps` |
 | `DEPLOY_HOST` | Secret | nom ou IP du VPS |
-| `DEPLOY_USER` | Secret | `deploy` |
+| `DEPLOY_USER` | Secret | `denis-deploy` |
 | `DEPLOY_PORT` | Secret (facultatif) | port SSH si ce n'est pas 22 |
-| `DEPLOY_ENABLED` | Variable | `true` |
+| `DEPLOY_ENABLED` | Variable | `true`, **après** l'essai de l'étape 5 |
 
-Puis supprimer `gha_deploy` de votre poste (pour en changer : nouvelle paire, nouvelle ligne `authorized_keys`, nouveau secret, retirer l'ancienne ligne).
-
-**6. Essai à la main avant d'activer** : `ssh -i gha_deploy deploy@<hôte> $(git rev-parse origin/main)` doit afficher les étapes puis « déploiement terminé ». Ensuite, relancer le dernier run de CI ou pousser un commit.
+**5. Essai à la main avant d'activer** : `ssh -i gha_deploy denis-deploy@<hôte> <sha>` (le SHA complet du dernier commit de `main` : `git rev-parse origin/main`) doit afficher les étapes puis « déploiement terminé ». Ensuite, créer la variable `DEPLOY_ENABLED`, supprimer `gha_deploy` de votre poste (pour en changer : nouvelle paire, nouvelle ligne `authorized_keys`, nouveau secret, retirer l'ancienne ligne) et pousser un commit ou relancer le dernier run de CI.
 
 ## Conventions de données
 
@@ -212,7 +222,7 @@ Préfixe `/api/v1`, JSON, `Authorization: Bearer <API_TOKEN>`, erreurs `applicat
 Exemple :
 
 ```sh
-curl -s -H "Authorization: Bearer $API_TOKEN" "https://$DOMAIN/api/v1/export/daily?from=2026-11-01&to=2026-11-30&format=csv" -o novembre.csv
+curl -s -H "Authorization: Bearer $API_TOKEN" "https://<domaine>/api/v1/export/daily?from=2026-11-01&to=2026-11-30&format=csv" -o novembre.csv
 ```
 
 ### Corrélations
@@ -253,7 +263,7 @@ Tant qu'aucun import automatique n'existe, la saisie passe par les outils MCP (`
 `api/scripts/import-file.ts` renomme les colonnes d'un fichier source vers les colonnes canoniques, décale les dates si besoin, convertit les durées `h:mm[:ss]` en minutes, puis envoie à l'API :
 
 ```sh
-export API_URL=https://$DOMAIN API_TOKEN=...
+export API_URL=https://<domaine> API_TOKEN=...
 # depuis le dossier qui contient le fichier, avec l'image déjà construite sur le VPS :
 docker run --rm -e API_URL -e API_TOKEN -v "$PWD:/data:ro" eat-sleep-repeat:latest \
   node dist/scripts/import-file.js --kind nights --file /data/nuits.csv --dry-run
@@ -308,7 +318,7 @@ docker compose exec db psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT act
 
 ## Sécurité
 
-- HTTPS obligatoire (Caddy, certificat Let's Encrypt automatique, HSTS). Seul Caddy publie des ports ; seules `/health`, `/api/v1/*` et `/mcp` sont relayées.
+- HTTPS obligatoire : nginx de l'hôte avec certificat certbot, HSTS posé par l'app. L'app ne publie qu'un port, sur la boucle locale (`127.0.0.1:8780`) ; nginx ne relaie que `/health`, `/api/v1/*` et `/mcp`.
 - Tout est authentifié sauf `/health`, qui ne renvoie que `{"status":"ok"}`. Jetons comparés par empreinte SHA-256 en temps constant ; jetons API et MCP distincts (refus au démarrage s'ils se recoupent).
 - Limitation de débit par IP (300 req/min) et blocage après 20 échecs d'authentification en 15 minutes.
 - Journal d'audit de toutes les écritures (`audit_log` : qui, quand, quel outil ou quelle route, payload), dans la même transaction que l'écriture.

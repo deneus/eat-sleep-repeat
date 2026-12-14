@@ -1,5 +1,6 @@
-# Production sur le VPS : base PostgreSQL, application (API REST + MCP), Caddy (HTTPS), sauvegardes.
-# Seul Caddy publie des ports. Tous les secrets viennent de .env (voir .env.example).
+# Production sur le VPS : base PostgreSQL, application (API REST + MCP), sauvegardes.
+# Le HTTPS est assuré par le nginx de l'hôte (vhost : deploy/nginx/eat-sleep-repeat.conf), qui relaie
+# vers l'app publiée sur 127.0.0.1:8780 uniquement. Tous les secrets viennent de .env (voir .env.example).
 name: eat-sleep-repeat
 
 services:
@@ -33,6 +34,13 @@ services:
       TRUST_PROXY: "1"
       RATE_LIMIT_PER_MIN: ${RATE_LIMIT_PER_MIN:-300}
       AUTH_FAILURES_PER_15MIN: ${AUTH_FAILURES_PER_15MIN:-20}
+      # Import Google Health (facultatif : inerte si ces trois variables sont vides).
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      GOOGLE_TOKEN_KEY: ${GOOGLE_TOKEN_KEY:-}
+      GOOGLE_REDIRECT_URI: ${GOOGLE_REDIRECT_URI:-http://127.0.0.1:8765/callback}
+      GOOGLE_SYNC_DAYS: ${GOOGLE_SYNC_DAYS:-10}
+      GOOGLE_SYNC_INTERVAL_MIN: ${GOOGLE_SYNC_INTERVAL_MIN:-60}
     depends_on:
       db:
         condition: service_healthy
@@ -40,24 +48,10 @@ services:
     tmpfs: [/tmp]
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    networks: [backend, edge]
-
-  caddy:
-    image: caddy:2.11.9-alpine
-    restart: unless-stopped
-    environment:
-      DOMAIN: ${DOMAIN:?}
-      ACME_EMAIL: ${ACME_EMAIL:?}
+    # Boucle locale seulement : nginx (hôte) est le seul à joindre ce port.
     ports:
-      - "80:80"
-      - "443:443"
-      - "443:443/udp"
-    volumes:
-      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy_data:/data
-      - caddy_config:/config
-    depends_on: [app]
-    networks: [edge]
+      - "127.0.0.1:8780:3000"
+    networks: [backend, edge]
 
   backup:
     build: ./deploy/backup
@@ -83,9 +77,8 @@ services:
 networks:
   backend:
     internal: true
+  # Réseau non interne, nécessaire pour publier le port de l'app sur l'hôte.
   edge:
 
 volumes:
   pgdata:
-  caddy_data:
-  caddy_config:

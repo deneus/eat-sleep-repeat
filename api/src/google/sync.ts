@@ -1,0 +1,193 @@
+/**
+ * Synchronisation Google Health -> nuits : relit les N dernières nuits à chaque passage
+ * (rattrapage : un passage manqué est repris au suivant ; l'écriture est un upsert partiel idempotent).
+ */
+import { z } from 'zod';
+import type { Ctx } from '../audit.js';
+import { query } from '../db.js';
+import { AppError } from '../errors.js';
+import { upsertNight } from '../services/daily.js';
+import { addDays, today } from '../time.js';
+import { GoogleReauthRequired, fetchAll, refreshAccessToken, type TokenResponse } from './client.js';
+import { decryptSecret, encryptSecret } from './crypto.js';
+import { toNightPatches } from './mapping.js';
+import { getGoogleSettings, type GoogleSettings } from './settings.js';
+
+interface AuthRow {
+  refresh_token_enc: string | null;
+  access_token_enc: string | null;
+  access_expires_at: string | null;
+  scope: string | null;
+  status: 'ok' | 'reauth_required' | 'error';
+  last_error: string | null;
+  authorized_at: string | null;
+  last_sync_at: string | null;
+  last_sync_ok_at: string | null;
+  last_sync_nights: number | null;
+}
+
+export const REAUTH_HELP =
+  "Relancer l'autorisation sur le serveur : docker compose exec app node dist/scripts/google-auth.js (voir README, Import Google Health).";
+
+async function loadAuth(): Promise<AuthRow | undefined> {
+  const [row] = await query<AuthRow & Record<string, unknown>>('SELECT * FROM google_auth WHERE id = 1');
+  return row;
+}
+
+/** État de l'import, sans aucun jeton. */
+export async function getGoogleStatus() {
+  const s = getGoogleSettings();
+  const row = s ? await loadAuth() : undefined;
+  const authorized = Boolean(row?.refresh_token_enc);
+  return {
+    configured: Boolean(s),
+    authorized,
+    status: !s ? 'not_configured' : !authorized ? 'not_authorized' : row!.status,
+    last_error: row?.last_error ?? null,
+    authorized_at: row?.authorized_at ?? null,
+    last_sync_at: row?.last_sync_at ?? null,
+    last_sync_ok_at: row?.last_sync_ok_at ?? null,
+    last_sync_nights: row?.last_sync_nights ?? null,
+    sync_days: s?.syncDays ?? null,
+    auto_sync_every_min: s?.syncIntervalMin || null,
+    ...(row?.status === 'reauth_required' || (s && !authorized) ? { action: REAUTH_HELP } : {}),
+  };
+}
+
+/** Enregistre une autorisation fraîche (script google-auth). */
+export async function storeAuthorization(tokens: TokenResponse): Promise<void> {
+  const s = requireSettings();
+  if (!tokens.refresh_token) {
+    throw new AppError(502, 'Autorisation incomplète', "Google n'a pas renvoyé de jeton de renouvellement : relancer l'autorisation (prompt=consent).");
+  }
+  await query(
+    `INSERT INTO google_auth (id, refresh_token_enc, access_token_enc, access_expires_at, scope, status, last_error, authorized_at)
+     VALUES (1, $1, $2, now() + make_interval(secs => $3), $4, 'ok', NULL, now())
+     ON CONFLICT (id) DO UPDATE SET refresh_token_enc = EXCLUDED.refresh_token_enc, access_token_enc = EXCLUDED.access_token_enc,
+       access_expires_at = EXCLUDED.access_expires_at, scope = EXCLUDED.scope, status = 'ok', last_error = NULL,
+       authorized_at = now()`,
+    [encryptSecret(tokens.refresh_token, s.tokenKey), encryptSecret(tokens.access_token, s.tokenKey), tokens.expires_in ?? 0, tokens.scope ?? null],
+  );
+}
+
+function requireSettings(): GoogleSettings {
+  const s = getGoogleSettings();
+  if (!s) {
+    throw new AppError(503, 'Import Google Health non configuré', 'Renseigner GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET et GOOGLE_TOKEN_KEY (voir README).');
+  }
+  return s;
+}
+
+/** Jeton d'accès valide encore au moins 5 minutes, renouvelé si besoin (rotation du jeton de renouvellement gérée). */
+async function accessToken(s: GoogleSettings, row: AuthRow): Promise<string> {
+  const expires = row.access_expires_at ? Date.parse(row.access_expires_at) : 0;
+  if (row.access_token_enc && expires - Date.now() > 5 * 60_000) return decryptSecret(row.access_token_enc, s.tokenKey);
+  const refreshed = await refreshAccessToken(s, decryptSecret(row.refresh_token_enc!, s.tokenKey));
+  await query(
+    `UPDATE google_auth SET access_token_enc = $1, access_expires_at = now() + make_interval(secs => $2),
+       refresh_token_enc = COALESCE($3, refresh_token_enc), scope = COALESCE($4, scope) WHERE id = 1`,
+    [
+      encryptSecret(refreshed.access_token, s.tokenKey),
+      refreshed.expires_in ?? 3600,
+      refreshed.refresh_token ? encryptSecret(refreshed.refresh_token, s.tokenKey) : null,
+      refreshed.scope ?? null,
+    ],
+  );
+  return refreshed.access_token;
+}
+
+export const GoogleSyncInput = z.strictObject({
+  days: z.coerce.number().int().min(1).max(90).optional().describe('Nuits relues, en remontant depuis aujourd\'hui (défaut GOOGLE_SYNC_DAYS, 10)'),
+});
+
+export interface SyncResult {
+  from: string;
+  to: string;
+  nights_written: number;
+  wake_dates: string[];
+  errors: { wake_date: string; error: string }[];
+}
+
+let running: Promise<SyncResult> | null = null;
+
+/** Un seul passage à la fois : un appel pendant un passage en cours attend son résultat. */
+export function syncGoogleHealth(ctx: Ctx, input: unknown = {}): Promise<SyncResult> {
+  if (running) return running;
+  running = doSync(ctx, input).finally(() => {
+    running = null;
+  });
+  return running;
+}
+
+async function doSync(ctx: Ctx, input: unknown): Promise<SyncResult> {
+  const s = requireSettings();
+  const { days } = GoogleSyncInput.parse(input ?? {});
+  const row = await loadAuth();
+  if (!row?.refresh_token_enc) {
+    throw new AppError(409, 'Google Health non autorisé', REAUTH_HELP);
+  }
+  const to = today();
+  const from = addDays(to, -((days ?? s.syncDays) - 1));
+  await query('UPDATE google_auth SET last_sync_at = now() WHERE id = 1');
+  try {
+    const token = await accessToken(s, row);
+    const points = await fetchAll(s, token, from, addDays(to, 1));
+    const patches = toNightPatches(points);
+    const result: SyncResult = { from, to, nights_written: 0, wake_dates: [], errors: [] };
+    for (const [wake, patch] of [...patches].sort(([a], [b]) => a.localeCompare(b))) {
+      if (wake < from || wake > to) continue;
+      try {
+        await upsertNight(ctx, wake, { ...patch, source: 'import_health' }, undefined, { timeSource: 'import' });
+        result.nights_written++;
+        result.wake_dates.push(wake);
+      } catch (err) {
+        result.errors.push({ wake_date: wake, error: (err as Error).message.slice(0, 300) });
+      }
+    }
+    await query(
+      `UPDATE google_auth SET status = $1, last_error = $2, last_sync_ok_at = now(), last_sync_nights = $3 WHERE id = 1`,
+      [result.errors.length ? 'error' : 'ok', result.errors.length ? `${result.errors.length} nuit(s) refusée(s)` : null, result.nights_written],
+    );
+    return result;
+  } catch (err) {
+    const reauth = err instanceof GoogleReauthRequired;
+    await query('UPDATE google_auth SET status = $1, last_error = $2 WHERE id = 1', [
+      reauth ? 'reauth_required' : 'error',
+      (err as Error).message.slice(0, 500),
+    ]);
+    if (reauth) throw new AppError(409, 'Autorisation Google à renouveler', `${(err as Error).message}. ${REAUTH_HELP}`);
+    if (err instanceof AppError) throw err;
+    throw new AppError(502, 'Échec de la synchronisation Google Health', (err as Error).message.slice(0, 500));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Minuteur
+// ---------------------------------------------------------------------------
+
+const SCHEDULER_CTX: Ctx = { actor: 'google-sync', channel: 'script', action: 'google_sync' };
+
+/** Démarre la synchronisation automatique ; renvoie de quoi l'arrêter. Inerte sans configuration. */
+export function startGoogleScheduler(log: (fields: Record<string, unknown>) => void): () => void {
+  const s = getGoogleSettings();
+  if (!s || s.syncIntervalMin <= 0) return () => undefined;
+  const tick = async () => {
+    try {
+      const row = await loadAuth();
+      // Pas d'autorisation, ou autorisation refusée par Google : inutile d'insister, l'état le signale.
+      if (!row?.refresh_token_enc || row.status === 'reauth_required') return;
+      const r = await syncGoogleHealth(SCHEDULER_CTX);
+      log({ msg: 'google sync', nights: r.nights_written, errors: r.errors.length });
+    } catch (err) {
+      log({ msg: 'google sync failed', err: (err as Error).message.slice(0, 300) });
+    }
+  };
+  const first = setTimeout(() => void tick(), 30_000);
+  const every = setInterval(() => void tick(), s.syncIntervalMin * 60_000);
+  first.unref();
+  every.unref();
+  return () => {
+    clearTimeout(first);
+    clearInterval(every);
+  };
+}

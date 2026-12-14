@@ -32,7 +32,7 @@ export async function purgeDemo(): Promise<Record<string, number>> {
 
 export async function purgeAll(): Promise<void> {
   await tx(async (c) => {
-    await c.query('TRUNCATE activities, practices, recipes, meals, nights, bipap_nights, workouts, daily_factors, audit_log RESTART IDENTITY CASCADE');
+    await c.query('TRUNCATE activities, practices, recipes, meals, nights, bipap_nights, workouts, daily_factors, audit_log, google_auth RESTART IDENTITY CASCADE');
   });
 }
 

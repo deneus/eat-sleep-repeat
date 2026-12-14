@@ -10,7 +10,7 @@ beforeAll(() => {
 
 beforeEach(async () => {
   await getPool().query(
-    'TRUNCATE activities, practices, recipes, meals, nights, bipap_nights, workouts, daily_factors, audit_log RESTART IDENTITY CASCADE',
+    'TRUNCATE activities, practices, recipes, meals, nights, bipap_nights, workouts, daily_factors, audit_log, google_auth RESTART IDENTITY CASCADE',
   );
 });
 

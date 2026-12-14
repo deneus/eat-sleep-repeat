@@ -18,6 +18,7 @@ import { mealsForDays, type Meal } from './meals.js';
 import { workoutsForDays, type Workout } from './workouts.js';
 import { practicesForDays, type Practice } from './practices.js';
 import { activitiesForDays, type Activity } from './activities.js';
+import { getGoogleStatus } from '../google/sync.js';
 import type { DateTime } from 'luxon';
 
 export const GOOD_NIGHT_THRESHOLD = 70;
@@ -459,7 +460,9 @@ export const RangeOnly = z
   .refine((q) => q.from <= q.to, { message: 'from doit être <= to', path: ['to'] })
   .refine((q) => daysBetween(q.from, q.to) < MAX_EXPORT_DAYS, { message: `Maximum ${MAX_EXPORT_DAYS} jours`, path: ['to'] });
 
-export async function getMissingData(input: unknown): Promise<{ from: string; to: string; days: MissingDay[]; complete_days: number }> {
+export async function getMissingData(
+  input: unknown,
+): Promise<{ from: string; to: string; days: MissingDay[]; complete_days: number; warnings?: string[] }> {
   const { from, to } = RangeOnly.parse(input);
   const p = await loadPeriod(from, to);
   const days: MissingDay[] = [];
@@ -469,7 +472,12 @@ export async function getMissingData(input: unknown): Promise<{ from: string; to
     if (missing.length) days.push({ day: d, missing });
     else complete++;
   }
-  return { from, to, days, complete_days: complete };
+  const warnings: string[] = [];
+  const google = await getGoogleStatus();
+  if (google.configured && google.status !== 'ok') {
+    warnings.push(`Import Google Health en panne (${google.status}${google.last_error ? ` : ${google.last_error}` : ''}). ${google.action ?? ''}`.trim());
+  }
+  return { from, to, days, complete_days: complete, ...(warnings.length ? { warnings } : {}) };
 }
 
 /** Un jour est "complet" s'il a des repas avec énergie, des facteurs et une nuit suivante avec score d'aptitude. */

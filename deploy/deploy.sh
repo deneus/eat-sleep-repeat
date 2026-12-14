@@ -8,7 +8,10 @@
 #
 # Étapes : verrou -> fetch -> avance rapide sur ce SHA (jamais de retour en
 # arrière) -> sauvegarde chiffrée si la base tourne -> build + redémarrage en
-# attendant les healthchecks -> ménage des images orphelines.
+# attendant les healthchecks -> vérification de /health sur 127.0.0.1:8780.
+#
+# Pas de `docker image prune` : la commande est globale, et le VPS héberge
+# d'autres projets.
 #
 # Ne touche jamais aux volumes : pas de down -v, pas de prune --volumes,
 # pas de git clean (il effacerait .env et backups/).
@@ -66,8 +69,10 @@ main() {
   docker compose up -d --build --remove-orphans --wait --wait-timeout 180 \
     || { docker compose ps; docker compose logs --tail 50 app; fail "services pas sains après 180 s"; }
 
-  # Images sans tag laissées par le build (jamais de volumes).
-  docker image prune -f >/dev/null
+  # Même port que deploy/nginx/eat-sleep-repeat.conf et docker-compose.yml.
+  curl --fail --silent --show-error --retry 5 --retry-delay 2 --retry-all-errors \
+    -o /dev/null http://127.0.0.1:8780/health \
+    || fail "l'app ne répond pas sur http://127.0.0.1:8780/health"
 
   docker compose ps
   log "déploiement terminé"

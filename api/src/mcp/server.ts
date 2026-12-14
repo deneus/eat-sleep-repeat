@@ -32,6 +32,7 @@ import { createPractice, deletePractice, updatePractice } from '../services/prac
 import { createActivity, deleteActivity, updateActivity } from '../services/activities.js';
 import { createWorkout, deleteWorkout, updateWorkout } from '../services/workouts.js';
 import { addDays, daysBetween } from '../time.js';
+import { GoogleSyncInput, getGoogleStatus, syncGoogleHealth } from '../google/sync.js';
 
 export const SERVER_VERSION = '0.1.0';
 
@@ -53,6 +54,7 @@ const INSTRUCTIONS = `eat-sleep-repeat : journal repas / sommeil de Denis (fusea
 - Acupression, auto-massage, respiration, méditation, étirements, bain chaud, douche froide... : log_practice, une entrée par pratique, type déduit sans demander. Pratique lors d'un réveil nocturne : mettre l'heure réelle, elle sera rattachée à la nuit.
 - Une nuit est rattachée à la date du réveil (wake_date). Bonne nuit = readiness_score > 70.
 - Chaque matin, relever le panel complet de la nuit avec log_night (captures de l'application Google Health, ou connecteur Google Health s'il est disponible) : score d'aptitude (readiness_score), score de sommeil affiché (sleep_score), coucher et lever, durée, minutes léger / profond / paradoxal / éveil, temps au lit, VFC (hrv_ms), FC au repos et pendant le sommeil, SpO2, fréquence respiratoire, variation de température, réveils complets de 5 min ou plus (full_awakenings). hrv_entropy et awake_count ne sont pas affichés dans l'application : ils viennent seulement de l'API Google Health (dailyHeartRateVariability.entropy, nombre d'entrées AWAKE du résumé des stades) ; ne pas les chercher sur une capture ni les deviner. Ne remplir que ce qui est lisible ou fourni, ne rien estimer.
+- Import Google Health : le serveur relit seul les dernières nuits (stades, VFC et entropie, FC, SpO2, respiration, température) ; sync_google_health force une relecture. Il reste à relever sur l'application le score d'aptitude et le score de sommeil, que l'API ne fournit pas. Si get_missing_data ou sync_google_health signale une autorisation Google à renouveler, le dire à Denis avec la commande donnée.
 - sleep_score_estimated (méthode sleep_score@1) est calculé par le serveur à partir des stades, de hrv_entropy et de awake_count ; il est absent si une de ces entrées manque. C'est une estimation, pas le score de Google : toujours la présenter comme telle, et ne jamais la recopier dans sleep_score.
 - Alignement d'analyse : jour J (repas, sport, facteurs) contre la nuit J -> J+1 (wake_date = J+1).
 - Horodatage : tout ce qui est enregistré porte une heure. Priorité 1 : l'heure de la photo, si elle est visible (horloge, écran de l'appareil, date sur l'image) ou fournie avec l'image -> time_source=photo. Priorité 2 : l'heure donnée par Denis dans le chat ("ce midi", "hier vers 22h") -> time_source=chat. Sinon, ne pas inventer d'heure : laisser le champ vide, le serveur met l'heure de réception (time_source=received).
@@ -350,6 +352,27 @@ export function buildMcpServer(actor: string): McpServer {
     (args) => run(() => getDay(args.day)),
   );
   server.registerTool(
+    'sync_google_health',
+    {
+      title: 'Synchroniser Google Health',
+      description:
+        "Relit les dernières nuits dans Google Health et complète les nuits : coucher, lever, stades, éveils, VFC et entropie, FC au repos, SpO2, respiration, température. Ne touche jamais au score d'aptitude ni au score de sommeil affiché (à relever sur l'application). Le serveur le fait aussi automatiquement ; l'appeler le matin avant de relever le panel. Erreur 409 = autorisation Google à renouveler : le dire à Denis avec la commande indiquée.",
+      inputSchema: GoogleSyncInput,
+      annotations: UPSERT,
+    },
+    (args) => run(() => syncGoogleHealth(ctx('sync_google_health'), args)),
+  );
+  server.registerTool(
+    'get_google_health_status',
+    {
+      title: 'État de l\'import Google Health',
+      description: "Dit si l'import Google Health est configuré et autorisé, la dernière synchronisation réussie et la dernière erreur.",
+      inputSchema: z.strictObject({}),
+      annotations: READ,
+    },
+    () => run(() => getGoogleStatus()),
+  );
+  server.registerTool(
     'get_missing_data',
     {
       title: 'Données manquantes',
@@ -421,4 +444,5 @@ export const TOOL_NAMES = [
   'log_practice', 'update_practice', 'delete_practice',
   'log_activity', 'update_activity', 'delete_activity',
   'get_day', 'get_missing_data', 'export_daily', 'get_correlations', 'get_summary',
+  'sync_google_health', 'get_google_health_status',
 ] as const;

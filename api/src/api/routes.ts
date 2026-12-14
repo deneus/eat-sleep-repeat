@@ -32,6 +32,7 @@ import { RecipeSearch, createRecipe, deleteRecipe, getRecipe, listRecipes, searc
 import { createPractice, deletePractice, listPractices, updatePractice } from '../services/practices.js';
 import { createActivity, deleteActivity, listActivities, updateActivity } from '../services/activities.js';
 import { createWorkout, deleteWorkout, getWorkout, listWorkouts, updateWorkout } from '../services/workouts.js';
+import { GoogleSyncInput, getGoogleStatus, syncGoogleHealth } from '../google/sync.js';
 
 export interface HandlerInput {
   params: Record<string, string>;
@@ -165,5 +166,16 @@ export const routes: RouteDef[] = [
     body: BipapImport,
     csv: true,
     handler: ({ ctx, body, contentType }) => (isCsv(contentType) ? importBipapCsv(ctx, String(body ?? '')) : importBipap(ctx, body)),
+  },
+
+  // Google Health ------------------------------------------------------------------
+  { method: 'get', path: '/google/status', tag: 'imports', summary: 'État de l\'import Google Health (sans jeton)', handler: () => getGoogleStatus() },
+  {
+    method: 'post',
+    path: '/google/sync',
+    tag: 'imports',
+    summary: 'Relit les dernières nuits dans Google Health (stades, VFC et entropie, FC, SpO2, respiration, température). Idempotent.',
+    body: GoogleSyncInput,
+    handler: ({ ctx, body }) => syncGoogleHealth(ctx, body ?? {}),
   },
 ];
