@@ -1,0 +1,11 @@
+node_modules/
+dist/
+coverage/
+.env
+.env.*
+!.env.example
+backups/
+*.age
+*.dump
+*.log
+.DS_Store

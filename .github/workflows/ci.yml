@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Typecheck + tests (PostgreSQL réel)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tests dans Docker
+        run: sh scripts/test.sh
+      - name: Audit des dépendances de production
+        run: docker run --rm -v "$PWD:/app" -w /app node:26.13.0-alpine npm audit --omit=dev --audit-level=high
+
+  backup-restore:
+    name: Sauvegarde chiffrée -> restauration sur base vide
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Construction des images et test de restauration
+        run: sh scripts/test-backup-restore.sh

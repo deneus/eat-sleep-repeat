@@ -1,0 +1,267 @@
+# eat-sleep-repeat
+
+Journal repas / sommeil.
+
+Backend auto-hébergé où Claude (depuis claude.ai) écrit et lit les repas, nutriments, nuits, sport, facteurs du jour et données BiPAP de Denis, pour chercher des corrélations entre alimentation et qualité de nuit.
+
+- **API REST** `/api/v1` : source de vérité, utilisable par des scripts d'import.
+- **Serveur MCP distant** `/mcp` (Streamable HTTP) : 25 outils pour claude.ai. Ajout du connecteur : voir [CONNECTEUR.md](CONNECTEUR.md).
+- PostgreSQL 19, Node.js 26 LTS, TypeScript, SDK MCP officiel v2, Caddy (HTTPS automatique), sauvegardes quotidiennes chiffrées avec age.
+
+```
+claude.ai ──HTTPS──> Caddy ──> app (Node) ──> PostgreSQL
+                      │         ├─ /api/v1  (Bearer API_TOKENS)
+                      │         └─ /mcp     (Bearer MCP_TOKENS)
+scripts d'import ─────┘                     backup (pg_dump | age) -> ./backups
+```
+
+L'API et le serveur MCP tournent dans le même processus et partagent la même couche de services (`src/services`) : mêmes validations, même journal d'audit. Les outils MCP appellent ces services directement au lieu de repasser par HTTP (la spécification prévoyait des appels à l'API REST ; le résultat est identique, sans un aller-retour réseau ni un second jeton).
+
+## Installation sur le VPS (Ubuntu)
+
+Prérequis : Docker Engine avec le plugin Compose, un nom de domaine dont l'enregistrement A/AAAA pointe vers le VPS, ports 80 et 443 ouverts (`sudo ufw allow 80,443/tcp && sudo ufw allow 443/udp`).
+
+```sh
+git clone <dépôt> eat-sleep-repeat && cd eat-sleep-repeat
+cp .env.example .env
+chmod 600 .env
+```
+
+Remplir `.env` :
+
+| Variable | Rôle | Génération |
+|---|---|---|
+| `DOMAIN`, `ACME_EMAIL` | Domaine public, e-mail Let's Encrypt | |
+| `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` | Base de données | `openssl rand -hex 32` pour le mot de passe |
+| `API_TOKENS` | Jeton(s) Bearer de l'API REST, séparés par des virgules | `openssl rand -base64 48 \| tr -d '\n=+/'` |
+| `MCP_TOKENS` | Jeton(s) Bearer du serveur MCP, différents de ceux de l'API | idem |
+| `APP_TIMEZONE` | Fuseau qui définit un « jour » | `Europe/Amsterdam` |
+| `RATE_LIMIT_PER_MIN` | Requêtes par minute et par IP | 300 |
+| `AUTH_FAILURES_PER_15MIN` | Échecs d'authentification tolérés par IP | 20 |
+| `BACKUP_AGE_RECIPIENT` | Clé **publique** age des sauvegardes | voir ci-dessous |
+| `BACKUP_HOUR`, `BACKUP_RETENTION_DAYS`, `BACKUP_DIR` | Heure locale, rétention en jours, dossier hôte | 3, 30, `./backups` |
+
+Clé de sauvegarde, **sur votre poste, pas sur le VPS** (`age` : `apt install age`, `brew install age` ou `winget install FiloSottile.age`) :
+
+```sh
+age-keygen -o journal-backup.key
+# Public key: age1....   <- à mettre dans BACKUP_AGE_RECIPIENT
+```
+
+Garder `journal-backup.key` hors du VPS (gestionnaire de mots de passe + copie hors ligne). Sans elle, les sauvegardes sont illisibles : c'est voulu, un VPS compromis ne permet pas de lire l'historique.
+
+Démarrage :
+
+```sh
+sudo install -d -o 70 -g 70 -m 700 backups   # uid 70 = postgres dans l'image de sauvegarde
+docker compose up -d --build
+docker compose ps
+docker compose logs -f app caddy             # Ctrl+C pour sortir
+curl -s https://$DOMAIN/health               # {"status":"ok"}
+```
+
+Les migrations s'appliquent au démarrage de `app`. Les données PostgreSQL sont dans le volume nommé `eat-sleep-repeat_pgdata` : elles survivent à `docker compose down`, à un `kill` et aux redémarrages. Ne jamais lancer `docker compose down -v` (supprime les volumes).
+
+Mise à jour : `git pull && docker compose up -d --build`.
+
+## Conventions de données
+
+- **Horodatage de chaque donnée** : tout ce qui est stocké porte une heure et sa provenance (`time_source`) : `photo` (heure de prise de la photo, si Claude la voit sur l'image ou la reçoit avec), sinon `chat` (heure donnée par Denis), sinon `received` (heure de réception par le serveur, quand aucune heure n'est fournie), ou `import` (heure lue dans un fichier importé). Repas, séances et pratiques : l'heure de l'événement (`eaten_at`, `started_at`, `done_at`) devient facultative et vaut l'heure de réception si absente. Nuits, BiPAP et facteurs : `recorded_at` (dernière saisie) et `field_times`, l'heure et la provenance de chaque champ, car ces lignes se complètent en plusieurs fois. Chaque prise de médicament ou complément a un `taken_at`, par défaut l'heure de la saisie. Les recettes ne sont pas des événements : elles gardent `created_at` / `updated_at`. Le journal d'audit garde en plus l'heure serveur de chaque écriture.
+- **Jour** : date locale `Europe/Amsterdam`. Toutes les heures sont stockées en `timestamptz`. Une heure envoyée sans décalage (`2026-12-12T19:30`) est lue en heure locale ; avec décalage (`+01:00`, `Z`), c'est l'instant exact. Heure inexistante (passage à l'heure d'été, 02:30 le dernier dimanche de mars) : avancée d'une heure. Heure ambiguë (02:30 le dernier dimanche d'octobre) : première occurrence (heure d'été).
+- **Nuit** : rattachée à la date du **réveil** (`wake_date`). La nuit du 12 au 13 a `wake_date = 13`. Le réveil doit tomber ce jour-là, le coucher la veille ou le jour même. **Bonne nuit = `readiness_score` > 70.**
+- **Nutriments** : chaque valeur est une fourchette `{min, max, best}` avec `min <= best <= max`. Clés autorisées : voir `NUTRIENT_KEYS` dans `src/schemas.ts` (ajouter une clé là suffit : validation, totaux, export et corrélations suivent). Une clé inconnue est refusée.
+- **Confiance** : `A` recette pesée, `B` recette connue et portion estimée, `C` photo seule. En `C`, chaque fourchette doit être ouverte (`min < max`), sauf une valeur nulle `0/0/0` (ex. caféine d'une salade). Un repas tiré d'une recette reçoit `A` s'il est pesé, sinon `B` (ou `C` si la recette est elle-même en `C`).
+- **Repas depuis une recette** : `recipe_id` + `servings_eaten` sans `nutrients` = nutriments de la recette multipliés par les portions. Changer les portions plus tard recalcule.
+- **Suppression** : logique (`deleted_at`). Les upserts par date (`PUT /nights`, `/bipap`, `/factors`) réactivent une ligne supprimée.
+- **Upserts partiels** : `PUT /nights/{wake_date}`, `/bipap/{wake_date}` et `/factors/{day}` ne modifient que les champs envoyés ; `null` explicite vide un champ ; un champ absent est conservé. `intakes` remplace la liste entière ; `add_intakes` ajoute à la liste du jour.
+- **Repas habituels = recettes** : les plats que Denis mange souvent (banana bread, dahl...) sont enregistrés une fois comme recettes exactes (ingrédients, quantités, nombre de portions, nutriments par portion). Quand il en parle, Claude retrouve la recette (`search_recipes`, alias compris) et enregistre le repas avec `recipe_id` + `servings_eaten` : les nutriments viennent de la recette, pas d'une nouvelle estimation. Recette inconnue : Claude demande la recette exacte et l'enregistre avant le repas.
+- **Écarts et goûters** : `deviation = true` sur un repas qui sort des habitudes (plat hors recettes habituelles, recette modifiée, restaurant, gâteau, grignotage). Un goûter est un repas `snack`. Claude classe lui-même chaque écart d'après la photo, sans rien demander, dans `deviation_types` (plusieurs possibles) : `sweet` (sucré), `alcohol`, `rich` (gras ou copieux), `salty_processed` (salé ou industriel), `spicy` (épicé), `eating_out` (restaurant ou traiteur), `grazing` (grignotage). Un type renseigné implique `deviation = true`. L'alcool est aussi estimé en grammes (`alcohol_g`) dans les nutriments. Le repas tardif et la caféine ne sont pas des types : ils sont déjà captés par l'heure et `caffeine_mg`.
+- **Médication** : dans `intakes` des facteurs du jour, avec `kind` = `medication` ou `supplement`.
+- **Pratiques corporelles** (`practices`) : acupression (points dans `zones`, ex. `HT7 Shen Men`), auto-massage, respiration, méditation, étirements, yoga, chaleur (bain chaud, bouillotte), froid, autre. Une entrée par pratique ; Claude déduit le type et les zones de ce que dit Denis. Une pratique faite entre le coucher et le réveil (réveil nocturne) est rattachée à cette nuit (`night_practices_count`), sinon à la journée (du réveil jusqu'au coucher, après minuit compris).
+- **Activités** (`activities`), surtout la soirée : télé, téléphone, ordinateur, jeux vidéo, lecture, travail, discussion ou visite, ménage, sortie, musique ou podcast. Claude déduit le type et une stimulation estimée (`low`, `moderate`, `high`). Fin d'une activité : `ended_at`, sinon début + `duration_min`, sinon début de l'activité suivante ou coucher (fin estimée, signalée). Sans coucher connu ni activité suivante, la durée reste inconnue plutôt qu'inventée.
+- **Podcast pendant la marche** : `walk_podcast` dans les facteurs du jour, **non par défaut** (y compris les jours sans facteurs saisis).
+
+### Champs calculés (jamais saisis)
+
+- `moon_phase` (0 = nouvelle lune, 0.5 = pleine lune) et `moon_illumination` (0-1), calculés avec astronomy-engine à **minuit local entre J et J+1**, au milieu de la nuit analysée.
+- `last_meal_to_bed_min` : du dernier repas au coucher de la nuit J -> J+1. Fenêtre : du réveil du jour J (ou 00:00 si inconnu) jusqu'au coucher. Une collation à 00:30 avant un coucher à 01:15 compte pour cette nuit, même si sa date locale (pour les totaux nutritionnels) est J+1.
+- `dinner_share_kcal` : énergie (`best`) des repas `dinner` / énergie du jour.
+- `practices_count`, `practice_min_total`, `practices_<type>` (un compteur par type), `last_practice_end_to_bed_min` : pratiques de la journée ; `night_practices_count` : pratiques pendant la nuit J -> J+1, exclues des variables explicatives des corrélations (elles suivent souvent une mauvaise nuit plus qu'elles ne la causent).
+- **Soirée** (de 20h au coucher de la nuit J -> J+1, ou 4h si le coucher est inconnu ; après minuit compris) : `evening_activities_count`, `evening_activities_unknown_duration`, `evening_screen_min` (télé + téléphone + ordinateur + jeux), `evening_high_stimulation_min`, `evening_<type>_min` par type d'activité, `last_screen_end_to_bed_min`. Les minutes sont coupées à la fenêtre : une heure d'ordinateur de 19h30 à 20h30 compte 30 minutes.
+- `meals_from_recipe`, `deviations_count`, `deviation_kcal_best`, `deviations_<type>` (un compteur par type d'écart), `snacks_count`, `snack_kcal_best` : nombre de repas tirés d'une recette, nombre et énergie (`best`) des écarts et des goûters du jour.
+- Totaux journaliers : somme des `min`, des `max` et des `best`, avec la couverture (nombre de repas où chaque nutriment est renseigné).
+
+### Alignement de l'export
+
+La ligne du jour **J** contient les repas, le sport et les facteurs du jour J, et la nuit **J -> J+1** (`nights.wake_date = J+1`, colonnes `night_*`), ainsi que la BiPAP de cette même nuit (`bipap_*`). Le décalage est d'un jour calendaire, jamais de 24 h : il reste juste aux changements d'heure (testé sur les nuits du 28-29 mars et du 24-25 octobre 2026 dans `test/export.test.ts`).
+
+## API REST
+
+Préfixe `/api/v1`, JSON, `Authorization: Bearer <API_TOKEN>`, erreurs `application/problem+json` (avec `errors: [{field, message, expected}]`), pagination par curseur (`limit`, `cursor` -> `next_cursor`). La spécification complète est dans [`openapi.json`](openapi.json), aussi servie sur `GET /api/v1/openapi.json`.
+
+| Méthode | Route | Rôle |
+|---|---|---|
+| GET, POST | `/recipes` | Lister, créer |
+| GET | `/recipes/search?q=` | Recherche sans accents ni casse (nom, alias, tags, description) |
+| GET, PATCH, DELETE | `/recipes/{id}` | |
+| GET, POST | `/meals` | `?day=` ou `?from=&to=` |
+| GET, PATCH, DELETE | `/meals/{id}` | |
+| PUT | `/nights/{wake_date}` | Upsert partiel |
+| GET | `/nights?from=&to=` | |
+| PUT | `/bipap/{wake_date}` | Upsert partiel |
+| GET | `/bipap?from=&to=` | |
+| GET, POST | `/workouts` | `?from=&to=` |
+| GET, PATCH, DELETE | `/workouts/{id}` | |
+| PUT | `/factors/{day}` | Upsert partiel |
+| GET | `/factors?from=&to=` | |
+| GET, POST | `/practices` | Pratiques corporelles, `?from=&to=` |
+| PATCH, DELETE | `/practices/{id}` | |
+| GET, POST | `/activities` | Activités, `?from=&to=` |
+| PATCH, DELETE | `/activities/{id}` | |
+| GET | `/days/{day}` | Vue complète d'un jour |
+| GET | `/export/daily?from=&to=&format=csv\|json&nutrients=range\|best` | Une ligne par jour |
+| GET | `/stats/summary?from=&to=` | Jours complets, bonnes et mauvaises nuits, champs manquants |
+| GET | `/stats/correlations?target=readiness_score&from=&to=` | Spearman, `n`, IC 95 % |
+| POST | `/import/health`, `/import/bipap` | Imports en lot idempotents |
+| GET | `/health` (et `/api/v1/health`) | Sonde, sans authentification ni données |
+
+Exemple :
+
+```sh
+curl -s -H "Authorization: Bearer $API_TOKEN" "https://$DOMAIN/api/v1/export/daily?from=2026-11-01&to=2026-11-30&format=csv" -o novembre.csv
+```
+
+### Corrélations
+
+`GET /stats/correlations` calcule, pour chaque variable numérique du jour J, le coefficient de Spearman avec une mesure de la nuit J -> J+1 (`target` : `readiness_score` par défaut, ou `sleep_score`, `hrv_ms`, `resting_hr`, `sleep_duration_min`, `deep_min`, `rem_min`, `awake_min`, `spo2_avg`, `hr_sleep_avg`, `skin_temp_delta`), sur les paires complètes, avec `n` et un intervalle de confiance à 95 % (transformation de Fisher, erreur type `sqrt(1.06/(n-3))`).
+
+- Sous `n` = 20 jours appariés, une variable n'a ni `rho` ni intervalle : elle apparaît dans `insufficient_n`, et `conclusive` vaut `false` si aucune variable n'atteint le seuil.
+- Les autres mesures de la même nuit (`night_*`) sont exclues des variables explicatives : ce sont des résultats, pas des causes. `weekday` et `moon_phase` (circulaires) sont aussi exclues ; la lune passe par `moon_illumination`.
+- Avec une soixantaine de variables testées, environ une sur vingt paraîtra « significative » par hasard. Le champ `verdict` le rappelle.
+
+## Imports
+
+Tant qu'aucun import automatique n'existe, la saisie passe par les outils MCP (`log_night`, `log_bipap`). Les imports en lot sont **idempotents** : nuits, BiPAP et facteurs par date (upsert partiel), séances par clé naturelle `(source, started_at)`. Tout le lot passe dans une transaction : une ligne invalide annule l'import et l'erreur indique la ligne et le champ.
+
+### Formats canoniques
+
+**JSON** `POST /import/health` :
+
+```json
+{
+  "nights":   [{"wake_date": "2026-12-01", "readiness_score": 72, "hrv_ms": 40, "resting_hr": 55}],
+  "workouts": [{"started_at": "2026-12-01T18:00:00+01:00", "type": "course", "duration_min": 35, "intensity": "moderate"}],
+  "factors":  [{"day": "2026-12-01", "steps": 9500, "daylight_min": 45}]
+}
+```
+
+`POST /import/bipap` : `{"nights": [{"wake_date": "2026-12-01", "usage_min": 420, "ahi": 1.8, "leak_avg": 6, "leak_p95": 22, "pressure_avg": 9.4}]}`.
+
+**CSV** (`Content-Type: text/csv`, séparateur `,` ou `;`, décimales `.` ou `,`) : en-têtes = noms des champs. Cellule vide = champ non modifié ; `null` = champ vidé.
+
+- `POST /import/health?kind=nights` : `wake_date` + champs de nuit (`bedtime`, `wake_time`, `sleep_duration_min`, `readiness_score`, `sleep_score`, `deep_min`, `rem_min`, `light_min`, `awake_min`, `resting_hr`, `hrv_ms`, `hr_sleep_avg`, `spo2_avg`, `skin_temp_delta`, `external_awakenings`, `notes`)
+- `?kind=workouts` : `started_at`, `type`, `duration_min`, `intensity` (`low`/`moderate`/`high`), `avg_hr`, `calories`, `notes`
+- `?kind=factors` : `day` + champs de facteurs
+- `POST /import/bipap` : `wake_date`, `usage_min`, `ahi`, `leak_avg`, `leak_p95`, `pressure_avg`, `events` (JSON), `notes`
+
+### Script d'ingestion d'un export manuel
+
+`scripts/import-file.ts` renomme les colonnes d'un fichier source vers les colonnes canoniques, décale les dates si besoin, convertit les durées `h:mm[:ss]` en minutes, puis envoie à l'API :
+
+```sh
+export API_URL=https://$DOMAIN API_TOKEN=...
+# depuis le dossier qui contient le fichier, avec l'image déjà construite sur le VPS :
+docker run --rm -e API_URL -e API_TOKEN -v "$PWD:/data:ro" eat-sleep-repeat:latest \
+  node dist/scripts/import-file.js --kind nights --file /data/nuits.csv --dry-run
+```
+
+Options : `--map "Colonne source=champ,..."`, `--date-shift N`, `--duration-to-min col1,col2`, `--only-mapped`, `--dry-run` (affiche le CSV canonique sans rien envoyer). Le script peut aussi tourner sur votre poste : `npx tsx scripts/import-file.ts ...`.
+
+### État des sources automatiques (recherche du 12 décembre 2026, à reconfirmer)
+
+- **Fitbit / Google** : l'ancienne Fitbit Web API est remplacée par la Google Health API (`developers.google.com/health`), avec un nouveau consentement obligatoire. Les dates de fin de l'ancienne API divergent selon les sources (septembre à novembre 2026) : elle est très probablement déjà coupée. La table de compatibilité officielle liste le sommeil, la VFC quotidienne, la FC de repos, la SpO2 et des dérivés de température, **mais pas le score d'aptitude (readiness)**. Un développeur Fitbit le confirmait sur le forum communautaire. Conséquence : la cible de l'analyse, `readiness_score`, se saisira probablement à la main (photo de l'écran Fitbit + `log_night`), le reste pouvant venir d'un import.
+- **Health Connect** : stockage local Android, sans API cloud. Les sources ne concordent pas sur la présence de la VFC écrite par l'app Fitbit ; rien n'indique que le readiness y soit. Les applications d'export vers fichier ou webhook n'ont pas pu être vérifiées : tester avec un échantillon avant d'écrire une correspondance de colonnes.
+- **Google Takeout** : les noms et formats de fichiers ont changé au fil du temps ; seule méthode fiable : lister le contenu de votre propre archive.
+- **BiPAP** : saisie retenue (12 décembre 2026) : Denis photographie chaque matin l'écran résumé de l'appareil et Claude l'enregistre avec `log_bipap` (wake_date = date de la photo). L'import de fichiers reste disponible pour un historique. Marque et modèle à préciser (la première photo devrait les montrer). Pour ResMed (AirSense/AirCurve) et Philips DreamStation, la voie la plus sûre semble être la carte SD lue par OSCAR, puis l'export CSV. **Les noms de colonnes du CSV OSCAR n'ont pas pu être vérifiés** : aucune correspondance n'est codée en dur. Exporter un « Summary » depuis votre OSCAR, me transmettre la ligne d'en-tête, et on fixe le `--map`. Attention : OSCAR date probablement une nuit au jour du coucher, d'où `--date-shift 1` pour obtenir `wake_date` (à confirmer sur vos données).
+
+## Sauvegardes
+
+- Le service `backup` lance chaque jour à `BACKUP_HOUR` (heure locale) `pg_dump --format=custom | age --recipient <clé publique>` vers `BACKUP_DIR/journal-AAAAMMJJ-HHMMSS.dump.age`, vérifie l'en-tête de chiffrement, puis supprime les fichiers de plus de `BACKUP_RETENTION_DAYS` jours.
+- Sauvegarde immédiate : `docker compose run --rm backup backup`.
+- **Copie hors du VPS** (à mettre en place, non fourni) : une sauvegarde sur le même disque ne protège pas d'une perte du VPS. Par exemple un `rsync` quotidien depuis votre poste ou un `rclone` vers un stockage objet. Les fichiers sont chiffrés, la copie peut aller sur un stockage tiers.
+
+### Restauration (procédure testée)
+
+Sur une base vide (nouveau VPS, ou volume recréé) :
+
+```sh
+# 1. Copier la clé privée sur le VPS le temps de la restauration (lisible par l'uid 70 du conteneur)
+scp journal-backup.key vps:/tmp/journal-backup.key
+sudo chown 70:70 /tmp/journal-backup.key && sudo chmod 400 /tmp/journal-backup.key
+# 2. Démarrer uniquement la base, puis restaurer
+docker compose up -d db
+docker compose run --rm -v /tmp/journal-backup.key:/key:ro backup restore /backups/journal-20261212-030000.dump.age /key
+# 3. Effacer la clé du VPS, démarrer le reste
+sudo shred -u /tmp/journal-backup.key
+docker compose up -d
+```
+
+`restore` refuse une base qui contient déjà des données ; `FORCE=1` (`-e FORCE=1`) écrase avec `pg_restore --clean`. Le test automatisé `sh scripts/test-backup-restore.sh` (aussi en CI) fait tout le cycle : base source + semaine de démonstration, sauvegarde chiffrée avec une clé générée, restauration sur une base vide, comparaison d'empreintes table par table, refus sur une base non vide.
+
+## Rotation des jetons
+
+Plusieurs jetons peuvent être valides en même temps (séparés par des virgules), ce qui permet une rotation sans coupure.
+
+**API** : ajouter le nouveau jeton (`API_TOKENS=<ancien>,<nouveau>`), `docker compose up -d app`, mettre à jour les scripts clients, retirer l'ancien, `docker compose up -d app`.
+
+**MCP** : même principe, mais claude.ai ne permet pas de modifier l'authentification d'un connecteur : le supprimer et le recréer avec le nouveau jeton (voir [CONNECTEUR.md](CONNECTEUR.md)).
+
+Le journal d'audit enregistre l'empreinte courte du jeton utilisé (`api:1a2b3c4d`, `mcp:...`), ce qui montre quand l'ancien jeton n'est plus utilisé :
+
+```sh
+docker compose exec db psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT actor, max(at) FROM audit_log GROUP BY actor"
+```
+
+## Sécurité
+
+- HTTPS obligatoire (Caddy, certificat Let's Encrypt automatique, HSTS). Seul Caddy publie des ports ; seules `/health`, `/api/v1/*` et `/mcp` sont relayées.
+- Tout est authentifié sauf `/health`, qui ne renvoie que `{"status":"ok"}`. Jetons comparés par empreinte SHA-256 en temps constant ; jetons API et MCP distincts (refus au démarrage s'ils se recoupent).
+- Limitation de débit par IP (300 req/min) et blocage après 20 échecs d'authentification en 15 minutes.
+- Journal d'audit de toutes les écritures (`audit_log` : qui, quand, quel outil ou quelle route, payload), dans la même transaction que l'écriture.
+- PostgreSQL protégé par mot de passe, sur un réseau Docker interne sans accès Internet, sans port publié. Conteneur `app` en système de fichiers lecture seule, sans capacités Linux, `no-new-privileges`.
+- Journaux d'accès sans corps de requête (données de santé).
+- Sauvegardes chiffrées par clé publique : la clé privée n'est jamais sur le VPS.
+- Aucun secret dans le dépôt (`.env*` ignorés, sauf `.env.example`).
+
+## Démonstration et purge
+
+```sh
+docker compose exec app node dist/scripts/seed-demo.js --from 2026-11-30   # une semaine fictive, marquée [démo]
+docker compose exec app node dist/scripts/purge.js --demo                 # retire uniquement la démo
+docker compose exec app node dist/scripts/purge.js --all --yes-delete-everything   # vide tout (sauvegarder avant)
+```
+
+## Développement et tests
+
+Tout tourne dans Docker (runtime Linux identique à la CI et à la prod) :
+
+```sh
+sh scripts/test.sh                 # typecheck + 72 tests sur un vrai PostgreSQL (crée .env.test au 1er lancement)
+sh scripts/test.sh test/export.test.ts
+sh scripts/test-backup-restore.sh  # cycle sauvegarde -> restauration
+docker run --rm -v "$PWD:/app" -w /app node:26.13.0-alpine npx tsx scripts/gen-openapi.ts   # régénère openapi.json
+```
+
+Un test échoue si `openapi.json` n'est plus à jour. La CI GitHub Actions (`.github/workflows/ci.yml`) lance les deux scripts et `npm audit`.
+
+Organisation : `src/schemas.ts` (validation), `src/services/*` (logique métier), `src/api/routes.ts` (registre des routes, source de l'OpenAPI), `src/mcp/server.ts` (outils MCP), `migrations/*.sql`, `backup/` (image de sauvegarde), `scripts/` (démo, purge, import, tests).
+
+## Limites connues
+
+- Le score d'aptitude n'est exposé par aucune API connue : saisie manuelle probable.
+- Pas d'import automatique Fitbit, Health Connect ou BiPAP : uniquement les formats canoniques et le script de correspondance, en attendant des exemples réels de fichiers.
+- Médication : exportée en texte (`intakes`, `medications`), donc absente des corrélations. Des colonnes par médicament (pris oui/non) sont possibles si utile.
+- Heure de la photo : rien n'indique que claude.ai transmette au modèle les métadonnées EXIF d'une image (non vérifié). En pratique, `time_source = photo` ne sera utilisé que si l'heure est visible sur l'image (écran de la BiPAP, de la montre). Sinon c'est l'heure du chat ou de réception ; envoyer la photo juste après le repas donne une heure de réception proche de la réalité. Lire l'EXIF demanderait un envoi direct du fichier au serveur (endpoint d'upload, non fait).
+- Photos : seule la description textuelle est stockée (`photo_ref` est un champ texte libre) ; pas d'endpoint d'upload en version 1.
+- Le connecteur claude.ai n'a pas été testé de bout en bout (nécessite le déploiement).
+- Le conteneur PostgreSQL utilise le compte propriétaire de la base pour l'application ; un rôle applicatif aux droits réduits serait un durcissement possible.

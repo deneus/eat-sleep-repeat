@@ -1,0 +1,60 @@
+# Test de bout en bout sauvegarde -> restauration sur une base vide.
+# Usage : sh scripts/test-backup-restore.sh
+name: eat-sleep-repeat-backup-test
+
+x-db: &db
+  image: postgres:19.0-alpine
+  environment:
+    POSTGRES_USER: jrs
+    POSTGRES_PASSWORD: ${BT_DB_PASSWORD:?}
+    POSTGRES_DB: journal
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -U jrs -d journal"]
+    interval: 2s
+    timeout: 3s
+    retries: 30
+
+services:
+  src-db:
+    <<: *db
+    volumes: [bt_src:/var/lib/postgresql]
+  dst-db:
+    <<: *db
+    volumes: [bt_dst:/var/lib/postgresql]
+
+  seeder:
+    build: .
+    image: eat-sleep-repeat:latest
+    environment:
+      DATABASE_URL: postgres://jrs:${BT_DB_PASSWORD}@src-db:5432/journal
+      APP_TIMEZONE: Europe/Amsterdam
+    depends_on:
+      src-db: { condition: service_healthy }
+
+  backup-src:
+    build: ./backup
+    image: eat-sleep-repeat-backup:latest
+    environment: &bkenv
+      PGHOST: src-db
+      PGUSER: jrs
+      PGPASSWORD: ${BT_DB_PASSWORD}
+      PGDATABASE: journal
+      BACKUP_AGE_RECIPIENT: ${BT_AGE_RECIPIENT:-}
+      TZ: Europe/Amsterdam
+    volumes: [bt_backups:/backups]
+    depends_on:
+      src-db: { condition: service_healthy }
+
+  backup-dst:
+    image: eat-sleep-repeat-backup:latest
+    environment:
+      <<: *bkenv
+      PGHOST: dst-db
+    volumes: [bt_backups:/backups]
+    depends_on:
+      dst-db: { condition: service_healthy }
+
+volumes:
+  bt_src:
+  bt_dst:
+  bt_backups:

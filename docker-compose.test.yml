@@ -1,0 +1,35 @@
+# Base de test + exécution des tests dans un conteneur Linux (même runtime que la CI et la prod).
+# Usage : sh scripts/test.sh   (crée .env.test avec un mot de passe aléatoire au premier lancement)
+name: eat-sleep-repeat-test
+
+services:
+  db-test:
+    image: postgres:19.0-alpine
+    environment:
+      POSTGRES_USER: jrs
+      POSTGRES_PASSWORD: ${TEST_DB_PASSWORD:?TEST_DB_PASSWORD manquant (voir scripts/test.sh)}
+      POSTGRES_DB: jrs_test
+    volumes:
+      - pgdata_test:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U jrs -d jrs_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    # Aucun port publié : accessible uniquement depuis le réseau du projet.
+
+  tests:
+    image: node:26.13.0-alpine
+    working_dir: /app
+    volumes:
+      - .:/app
+    environment:
+      DATABASE_URL: postgres://jrs:${TEST_DB_PASSWORD}@db-test:5432/jrs_test
+      NODE_ENV: test
+    depends_on:
+      db-test:
+        condition: service_healthy
+    command: ["npx", "vitest", "run"]
+
+volumes:
+  pgdata_test:
