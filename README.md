@@ -5,7 +5,7 @@ Journal repas / sommeil.
 Backend auto-hébergé où Claude (depuis claude.ai) écrit et lit les repas, nutriments, nuits, sport, facteurs du jour et données BiPAP de Denis, pour chercher des corrélations entre alimentation et qualité de nuit.
 
 - **API REST** `/api/v1` : source de vérité, utilisable par des scripts d'import.
-- **Serveur MCP distant** `/mcp` (Streamable HTTP) : 25 outils pour claude.ai. Ajout du connecteur : voir [docs/CONNECTEUR.md](docs/CONNECTEUR.md).
+- **Serveur MCP distant** `/mcp` (Streamable HTTP) : 27 outils pour claude.ai. Ajout du connecteur : voir [docs/CONNECTEUR.md](docs/CONNECTEUR.md).
 - PostgreSQL 19, Node.js 26 LTS, TypeScript, SDK MCP officiel v2, sauvegardes quotidiennes chiffrées avec age. Le HTTPS est assuré par le nginx déjà installé sur l'hôte du VPS.
 
 ```
@@ -217,6 +217,8 @@ Préfixe `/api/v1`, JSON, `Authorization: Bearer <API_TOKEN>`, erreurs `applicat
 | GET | `/stats/summary?from=&to=` | Jours complets, bonnes et mauvaises nuits, champs manquants |
 | GET | `/stats/correlations?target=readiness_score&from=&to=` | Spearman, `n`, IC 95 % |
 | POST | `/import/health`, `/import/bipap` | Imports en lot idempotents |
+| GET | `/google/status` | État de l'import Google Health (sans jeton) |
+| POST | `/google/sync` | Relit les dernières nuits dans Google Health (`{"days": N}` facultatif) |
 | GET | `/health` (et `/api/v1/health`) | Sonde, sans authentification ni données |
 
 Exemple :
@@ -235,7 +237,34 @@ curl -s -H "Authorization: Bearer $API_TOKEN" "https://<domaine>/api/v1/export/d
 
 ## Imports
 
-Tant qu'aucun import automatique n'existe, la saisie passe par les outils MCP (`log_night`, `log_bipap`). Les imports en lot sont **idempotents** : nuits, BiPAP et facteurs par date (upsert partiel), séances par clé naturelle `(source, started_at)`. Tout le lot passe dans une transaction : une ligne invalide annule l'import et l'erreur indique la ligne et le champ.
+Les nuits viennent de deux sources : l'import Google Health (automatique, ci-dessous) et les outils MCP (`log_night` pour le score d'aptitude et le score de sommeil affichés, que l'API ne fournit pas ; `log_bipap`). Les imports en lot sont **idempotents** : nuits, BiPAP et facteurs par date (upsert partiel), séances par clé naturelle `(source, started_at)`. Tout le lot passe dans une transaction : une ligne invalide annule l'import et l'erreur indique la ligne et le champ.
+
+### Import Google Health (automatique)
+
+Le serveur lit lui-même l'API Google Health v4, sans passer par le téléphone ni par Personal-GoogleHealth. Toutes les `GOOGLE_SYNC_INTERVAL_MIN` minutes (60 par défaut), il relit les `GOOGLE_SYNC_DAYS` dernières nuits (10 par défaut) : un passage manqué (serveur arrêté, montre synchronisée tard) est rattrapé au suivant, et rejouer une nuit la met à jour sans doublon. `sync_google_health` (MCP) ou `POST /google/sync` forcent une relecture.
+
+| Donnée Google | Champ de la nuit |
+|---|---|
+| `sleep` (nuit principale, siestes ignorées) | `bedtime`, `wake_time`, `time_in_bed_min`, `light_min`, `deep_min`, `rem_min`, `sleep_duration_min` (= léger + profond + paradoxal), `awake_min`, `awake_count` (nombre AWAKE du résumé des stades), `full_awakenings` (périodes d'éveil de 5 min ou plus) |
+| `daily-heart-rate-variability` | `hrv_ms`, `hrv_entropy` |
+| `daily-resting-heart-rate` | `resting_hr` |
+| `daily-oxygen-saturation` | `spo2_avg` |
+| `daily-respiratory-rate` | `respiratory_rate` |
+| `daily-sleep-temperature-derivations` | `skin_temp_delta` (nuit - référence) |
+
+- Jamais écrits par l'import : `readiness_score` et `sleep_score` (l'API ne les fournit pas), les notes, et tout champ que Google ne renvoie pas (une valeur absente n'efface pas une saisie). Une valeur renvoyée par Google remplace en revanche une saisie manuelle du même champ. Provenance : `source = import_health`, `field_times.<champ>.source = import`.
+- Le score estimé `sleep_score_estimated` se calcule dès que stades, `hrv_entropy` et `awake_count` sont là.
+- Une nuit "CLASSIC" (sans stades détaillés, montre mal portée) n'a ni stades ni éveils, donc pas de score estimé.
+- Lecture seule, deux autorisations : `googlehealth.sleep.readonly` et `googlehealth.health_metrics_and_measurements.readonly`, source limitée aux appareils portés (`google-wearables`).
+
+**Mise en place (une fois) :**
+
+1. Console Google Cloud, projet du client OAuth de Personal-GoogleHealth (ou un nouveau, avec la Google Health API activée) : ajouter `http://127.0.0.1:8765/callback` aux URI de redirection autorisées du client. **Vérifier l'état de publication de l'écran de consentement** : en mode « Test », Google fait expirer le jeton de renouvellement au bout de 7 jours environ, et l'import s'arrête chaque semaine.
+2. Dans `.env` : `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_TOKEN_KEY` (`openssl rand -hex 32`), puis `docker compose up -d`.
+3. Autoriser : `docker compose exec app node dist/scripts/google-auth.js`. Ouvrir l'adresse affichée sur votre poste, accepter ; le navigateur arrive sur une page en erreur `127.0.0.1:8765` (rien n'y écoute, c'est voulu) : copier son adresse complète et la coller dans le terminal. Le script vérifie `state` et PKCE, enregistre les jetons chiffrés (AES-256-GCM, clé hors base) et lance une première synchronisation.
+4. État : `docker compose exec app node dist/scripts/google-auth.js --status`, ou `get_google_health_status` (MCP).
+
+Si Google refuse le jeton (révoqué, expiré) : l'état passe à `reauth_required`, la synchronisation automatique s'arrête, et `get_missing_data` le signale dans `warnings` avec la commande à relancer (étape 3). Perdre `GOOGLE_TOKEN_KEY` oblige aussi à réautoriser.
 
 ### Formats canoniques
 
