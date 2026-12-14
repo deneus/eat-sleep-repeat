@@ -1,0 +1,13 @@
+[Unit]
+Description=Surveille les demandes de reconstruction d'eat-sleep-repeat
+Documentation=file://__REPO__/README.md
+
+[Path]
+# Le récepteur du webhook dépose ce fichier après chaque avance rapide.
+# PathExists (et non PathChanged) : tant que le drapeau existe, le service est relancé,
+# donc un drapeau déposé pendant une reconstruction n'est jamais perdu.
+PathExists=__REPO__/.deploy-rebuild-requested
+Unit=esr-rebuild.service
+
+[Install]
+WantedBy=paths.target

@@ -74,11 +74,55 @@ services:
         condition: service_healthy
     networks: [backend]
 
+  # Récepteur du webhook GitHub de déploiement (README, « Déploiement automatique »).
+  # Actif seulement avec COMPOSE_PROFILES=deploy dans .env (sur le VPS) : absent en local et en CI.
+  deploy:
+    profiles: ["deploy"]
+    build: ./deploy/webhook
+    image: eat-sleep-repeat-deploy:latest
+    restart: unless-stopped
+    # L'uid propriétaire du clone. Repli sur `nobody` : un réglage oublié échoue bruyamment
+    # (impossible d'écrire le dépôt) au lieu de tourner sous un autre compte.
+    user: "${DEPLOY_UID:-65534}:${DEPLOY_GID:-65534}"
+    # Secret du webhook dans son propre fichier : aucun autre service ne le reçoit.
+    env_file:
+      - path: deploy/webhook.env
+        required: false
+    environment:
+      DEPLOY_BRANCH: main
+      GITHUB_REPOSITORY: deneus/eat-sleep-repeat
+      CI_WORKFLOW: .github/workflows/ci.yml
+      # Le clone appartient à DEPLOY_UID, pas à root : le dire à git.
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: safe.directory
+      GIT_CONFIG_VALUE_0: /repo
+      # Deploy key en lecture seule + clés d'hôte de GitHub épinglées : pas d'agent, pas de TOFU.
+      GIT_SSH_COMMAND: >-
+        ssh -i /ssh/deploy_key -o IdentitiesOnly=yes
+        -o UserKnownHostsFile=/ssh/known_hosts -o StrictHostKeyChecking=yes
+    ports:
+      # Boucle locale seulement : le nginx de l'hôte le joint, rien d'autre.
+      - "127.0.0.1:8781:9000"
+    volumes:
+      - .:/repo                       # le clone qu'il fait avancer
+      - ./deploy/ssh:/ssh:ro          # deploy_key + known_hosts (ignorés par git)
+      # Le conteneur tourne sous un uid de l'hôte que l'image ne connaît pas, et OpenSSH appelle
+      # getpwuid() d'abord (« No user exists for uid N ») : prêter les comptes de l'hôte suffit.
+      - /etc/passwd:/etc/passwd:ro
+      - /etc/group:/etc/group:ro
+    # Son propre réseau : aucune route vers la base ni l'app.
+    networks: [deploy-net]
+    read_only: true                   # seuls /repo et /tmp sont inscriptibles
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
 networks:
   backend:
     internal: true
   # Réseau non interne, nécessaire pour publier le port de l'app sur l'hôte.
   edge:
+  deploy-net:
 
 volumes:
   pgdata:

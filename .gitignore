@@ -9,3 +9,11 @@ backups/
 *.dump
 *.log
 .DS_Store
+
+# Clés privées (age, sauvegardes) : jamais dans le dépôt.
+*.key
+
+# Déploiement automatique (README) : secrets côté serveur et drapeau de reconstruction.
+deploy/ssh/
+deploy/webhook.env
+.deploy-rebuild-requested

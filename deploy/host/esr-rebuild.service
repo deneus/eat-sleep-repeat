@@ -1,0 +1,19 @@
+[Unit]
+Description=Reconstruit et redémarre eat-sleep-repeat
+Documentation=file://__REPO__/README.md
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+# Le propriétaire du clone, membre du groupe docker. Pas root : git tourne alors sous le même
+# uid que le conteneur du webhook, avec la deploy key en lecture seule du clone (core.sshCommand).
+User=__USER__
+Environment=REPO=__REPO__
+WorkingDirectory=__REPO__
+# Lancé depuis le clone, pas depuis une copie dans /usr/local/bin : une correction du script
+# arrive avec un push. Via /bin/sh, pour que le bit exécutable ne compte pas (git sous Windows
+# ne le garde pas).
+ExecStart=/bin/sh __REPO__/deploy/host/esr-rebuild.sh
+# Sauvegarde + npm ci + build TypeScript + téléchargement des images de base.
+TimeoutStartSec=1200

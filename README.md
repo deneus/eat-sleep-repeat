@@ -24,7 +24,7 @@ eat-sleep-repeat/
 ├── api/            Backend : API REST + serveur MCP (Node/TypeScript), migrations SQL, tests, scripts (démo, purge, import, OpenAPI), Dockerfile
 ├── mobile-app/     Application mobile (pas encore commencée)
 ├── web/            Site ou application web (pas encore commencé)
-├── deploy/         Exploitation : vhost nginx (nginx/), image de sauvegarde (backup/), script de déploiement
+├── deploy/         Exploitation : vhost nginx (nginx/), image de sauvegarde (backup/), déploiement automatique (webhook/, host/)
 ├── docs/           Documentation : ajout du connecteur claude.ai (CONNECTEUR.md)
 ├── scripts/        Scripts du dépôt : tests dans Docker, test sauvegarde -> restauration
 ├── docker-compose.yml               Production (db, app, backup)
@@ -40,9 +40,9 @@ Le VPS héberge déjà d'autres applications derrière un nginx installé sur l'
 
 Prérequis : Docker Engine avec le plugin Compose, nginx et certbot sur l'hôte, un nom de domaine dont l'enregistrement A/AAAA pointe vers le VPS, le port 8780 libre (`ss -ltn | grep 8780` ne doit rien afficher).
 
-Tout se fait en tant que `denis-deploy` (membre du groupe `docker`), sauf les commandes `sudo`.
+Tout se fait en tant que `deploy-denis` (membre du groupe `docker`), sauf les commandes `sudo`.
 
-**1. Cloner avec une clé de lecture propre à ce dépôt.**
+**1. Cloner avec une clé de lecture propre à ce dépôt.** La clé finit dans `deploy/ssh/` (ignoré par git), où le récepteur du déploiement automatique la retrouve.
 
 ```sh
 ssh-keygen -t ed25519 -N '' -C 'vps lecture eat-sleep-repeat' -f ~/.ssh/esr_deploy_key
@@ -52,12 +52,27 @@ mkdir -p ~/application
 GIT_SSH_COMMAND="ssh -i ~/.ssh/esr_deploy_key -o IdentitiesOnly=yes" \
   git clone git@github.com:deneus/eat-sleep-repeat.git ~/application/eat-sleep-repeat
 cd ~/application/eat-sleep-repeat
-git config core.sshCommand "ssh -i $HOME/.ssh/esr_deploy_key -o IdentitiesOnly=yes"
+REPO=$PWD
+
+# La clé rejoint deploy/ssh/, avec les clés d'hôte de GitHub prises sur son API (pas un ssh-keyscan aveugle).
+install -m 700 -d deploy/ssh
+mv ~/.ssh/esr_deploy_key deploy/ssh/deploy_key
+mv ~/.ssh/esr_deploy_key.pub deploy/ssh/deploy_key.pub
+curl -fsS https://api.github.com/meta \
+  | python3 -c 'import json,sys; [print("github.com", k) for k in json.load(sys.stdin)["ssh_keys"]]' \
+  > deploy/ssh/known_hosts
+chmod 600 deploy/ssh/deploy_key
+git config core.sshCommand \
+  "ssh -i $REPO/deploy/ssh/deploy_key -o IdentitiesOnly=yes -o UserKnownHostsFile=$REPO/deploy/ssh/known_hosts -o StrictHostKeyChecking=yes"
+git fetch origin main      # doit passer avec la deploy key
+
 cp .env.example .env
 chmod 600 .env
 ```
 
-Pas de bloc `Host github.com` dans `~/.ssh/config` : sur un utilisateur partagé, il ferait passer les autres dépôts par cette clé et casserait leurs `git pull`. `core.sshCommand` limite la clé à ce clone. Si `github.com` n'est pas encore dans `~/.ssh/known_hosts`, comparer l'empreinte proposée à celles publiées par GitHub avant d'accepter.
+Pas de bloc `Host github.com` dans `~/.ssh/config` : sur un utilisateur partagé, il ferait passer les autres dépôts par cette clé et casserait leurs `git pull`. `core.sshCommand` limite la clé à ce clone. Si le dossier a des ACL par défaut (un `+` dans `ls -la`), la clé peut sortir en 0644 et ssh la refuse : `setfacl -bR deploy/ssh; chmod 700 deploy/ssh; chmod 600 deploy/ssh/deploy_key`.
+
+Déjà cloné avec la clé dans `~/.ssh/esr_deploy_key` : faire seulement le bloc à partir de `install -m 700 -d deploy/ssh`.
 
 **2. Remplir `.env`** :
 
@@ -105,56 +120,90 @@ nginx n'est pas géré par le dépôt : une modification de `deploy/nginx/eat-sl
 
 Les migrations s'appliquent au démarrage de `app`. Les données PostgreSQL sont dans le volume nommé `eat-sleep-repeat_pgdata` : elles survivent à `docker compose down`, à un `kill` et aux redémarrages. Ne jamais lancer `docker compose down -v` (supprime les volumes).
 
-Mise à jour manuelle : `git pull && docker compose up -d --build` (ou, après un `git fetch`, `sh deploy/deploy.sh $(git rev-parse origin/main)`, qui fait en plus une sauvegarde avant). Une fois le déploiement automatique en place, un push sur `main` suffit.
+Mise à jour manuelle : `git pull && docker compose up -d --build`. Une fois le déploiement automatique en place, un push sur `main` suffit, et `touch .deploy-rebuild-requested` relance une reconstruction à la main (avec sauvegarde préalable).
 
-## Déploiement automatique (GitHub Actions -> VPS)
+## Déploiement automatique (webhook GitHub -> VPS)
 
-Après chaque push sur `main`, si les deux jobs de test passent, le job `deploy` de `.github/workflows/ci.yml` se connecte en SSH au VPS et lance `deploy/deploy.sh` avec le SHA du commit. Le script :
+Un push sur `main` part en production **seulement si la CI est verte**, sans qu'aucune clé SSH vers le serveur ne soit confiée à GitHub. Même mécanisme que free-poker-planning sur ce serveur.
 
-- prend un verrou (un seul déploiement à la fois) ;
-- refuse si le dépôt du VPS n'est pas sur `main` ou si des fichiers suivis ont été modifiés à la main ;
-- fait `git fetch` puis une **avance rapide** sur ce SHA : un vieux run relancé ne fait jamais revenir en arrière ;
-- lance une **sauvegarde chiffrée** si le service `backup` tourne (les migrations s'appliquent au démarrage de `app`) et annule le déploiement si elle échoue ;
-- lance `docker compose up -d --build --wait` : le job passe au rouge si les services ne sont pas sains en 180 s ;
-- vérifie `http://127.0.0.1:8780/health` ;
-- ne touche jamais aux volumes (pas de `down -v`, pas de `prune`, pas de `git clean`).
+```
+push main --> CI (tests + sauvegarde) --verte--> webhook workflow_run
+   --> nginx :443 /_deploy --> conteneur deploy 127.0.0.1:8781 (vérifie la signature HMAC)
+       --> git fetch (deploy key lecture seule) + merge --ff-only <commit validé>
+       --> dépose .deploy-rebuild-requested
+           --> systemd esr-rebuild.path (hôte)
+               --> deploy/host/esr-rebuild.sh : sauvegarde, build --pull, up -d --wait, /health
+```
 
-Le job est **désactivé** tant que la variable de dépôt `DEPLOY_ENABLED` ne vaut pas `true` : la CI reste verte avant que le VPS soit prêt.
+- **Le conteneur `deploy`** (`deploy/webhook/webhook.py`, Python sans dépendance) n'a pas accès à Docker : le socket Docker, c'est root sur le serveur, et c'est lui qui lit ce qui arrive d'Internet. Il n'agit que sur un `workflow_run` terminé en `success`, du workflow `ci.yml`, déclenché par un push sur `main`, pour le dépôt `deneus/eat-sleep-repeat`, et seulement si le commit est bien sur `origin/main`. Sans signature valide : 403. Système de fichiers en lecture seule, sans capabilities, sur son propre réseau (aucune route vers la base ni l'app).
+- **L'hôte** (`deploy/host/`) refuse de reconstruire si la copie de travail est modifiée ou si `HEAD` n'est pas sur `origin/main`, après un `fetch` refait auprès de GitHub. Il fait une **sauvegarde chiffrée** avant (les migrations s'appliquent au démarrage de l'app) et s'arrête si elle échoue. **À garder en tête : avec ce mécanisme, pousser sur `main` exécute du code sur le serveur avec les droits de Docker.** C'est le prix du déploiement automatique.
+- **Pas de retour arrière automatique** : si le build ou `/health` échoue, lire `journalctl -u esr-rebuild`, corriger, repousser. Ne touche jamais aux volumes (pas de `down -v`, pas de `prune`, pas de `git clean`).
 
 ### Mise en place (une fois, après l'installation ci-dessus)
 
-Le groupe `docker` équivaut à root sur la machine : c'est pour ça que la clé confiée à GitHub est limitée à une seule commande (étape 2).
-
-**1. Sur votre poste : la clé que GitHub Actions utilisera.**
+Dans le clone, en tant que `deploy-denis` :
 
 ```sh
-ssh-keygen -t ed25519 -f gha_deploy -N "" -C "github-actions eat-sleep-repeat"   # PowerShell : -N '""'
+cd ~/application/eat-sleep-repeat
+REPO=$PWD
+
+# 1. Secret du webhook, dans son propre fichier (seul le conteneur deploy le reçoit).
+umask 077
+printf 'WEBHOOK_SECRET=%s\n' "$(openssl rand -hex 32)" > deploy/webhook.env
+chmod 600 deploy/webhook.env
+cat deploy/webhook.env          # la valeur sert à l'étape 4 côté GitHub
+
+# 2. Activer le service dans .env.
+cat >> .env <<EOF
+COMPOSE_PROFILES=deploy
+DEPLOY_UID=$(id -u)
+DEPLOY_GID=$(id -g)
+EOF
+ss -ltn | grep 8781             # ne doit rien afficher (port libre)
+docker compose up -d --build deploy
+docker compose logs deploy      # "listening on :9000, deneus/eat-sleep-repeat on main"
 ```
 
-**2. Sur le VPS : autoriser cette clé pour une seule commande.** Ajouter une ligne au `~/.ssh/authorized_keys` de `denis-deploy` (droits 600) : le préfixe ci-dessous, suivi du contenu de `gha_deploy.pub`. Le chemin suppose que le home est `/home/denis-deploy` (vérifier avec `echo $HOME`).
+Puis avec `sudo` :
 
+```sh
+# 3. Unités systemd (le script reste dans le clone : un push le met à jour).
+for unit in esr-rebuild.service esr-rebuild.path; do
+  sed -e "s|__REPO__|$REPO|g" -e "s|__USER__|$(stat -c %U "$REPO")|g" \
+    "$REPO/deploy/host/$unit" | sudo tee "/etc/systemd/system/$unit" > /dev/null
+done
+sudo systemctl daemon-reload
+sudo systemctl enable --now esr-rebuild.path
 ```
-restrict,command="sh /home/denis-deploy/application/eat-sleep-repeat/deploy/deploy.sh" ssh-ed25519 AAAA... github-actions eat-sleep-repeat
+
+nginx : le vhost `deploy/nginx/eat-sleep-repeat.conf` contient déjà `location = /_deploy`. S'il a été installé avant cette section, reporter ce bloc à la main dans `/etc/nginx/sites-available/eat-sleep-repeat`, puis `sudo nginx -t && sudo systemctl reload nginx`.
+
+**4. Côté GitHub**, dépôt > **Settings > Webhooks > Add webhook** :
+
+| Champ | Valeur |
+|---|---|
+| Payload URL | `https://<domaine>/_deploy` |
+| Content type | `application/json` |
+| Secret | la valeur de `WEBHOOK_SECRET` (`deploy/webhook.env`) |
+| Events | *Let me select individual events* > **Workflow runs** uniquement |
+
+GitHub envoie un `ping` à la création : la livraison (Recent Deliveries) doit répondre **200 pong**.
+
+### Vérifier, dépanner
+
+```sh
+systemctl status esr-rebuild.path        # "active (waiting)"
+docker compose logs -f deploy            # réception et avance rapide
+journalctl -u esr-rebuild -f             # sauvegarde, build, up --wait, /health
+touch .deploy-rebuild-requested          # relance une reconstruction à la main
 ```
 
-`restrict` coupe le terminal, les redirections de ports et l'agent ; `command=` remplace toute commande envoyée par celle-ci (le SHA arrive dans `SSH_ORIGINAL_COMMAND`). Si le secret fuit, il permet seulement de redéployer un commit déjà présent sur `main`.
-
-Le port SSH doit rester joignable depuis Internet (les adresses des runners GitHub changent) : authentification par clé seulement (`PasswordAuthentication no` dans `sshd_config`).
-
-**3. Épingler la clé d'hôte du VPS.** Sur votre poste : `ssh-keyscan -t ed25519 <hôte> > known_hosts_vps` (ou `-p <port>` si le port n'est pas 22). Vérifier que `ssh-keygen -lf known_hosts_vps` affiche la même empreinte que `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` lancé sur le VPS.
-
-**4. Sur GitHub** (dépôt > Settings > Secrets and variables > Actions) :
-
-| Nom | Type | Valeur |
-|---|---|---|
-| `DEPLOY_SSH_KEY` | Secret | contenu de `gha_deploy` (clé **privée**) |
-| `DEPLOY_KNOWN_HOSTS` | Secret | contenu de `known_hosts_vps` |
-| `DEPLOY_HOST` | Secret | nom ou IP du VPS |
-| `DEPLOY_USER` | Secret | `denis-deploy` |
-| `DEPLOY_PORT` | Secret (facultatif) | port SSH si ce n'est pas 22 |
-| `DEPLOY_ENABLED` | Variable | `true`, **après** l'essai de l'étape 5 |
-
-**5. Essai à la main avant d'activer** : `ssh -i gha_deploy denis-deploy@<hôte> <sha>` (le SHA complet du dernier commit de `main` : `git rev-parse origin/main`) doit afficher les étapes puis « déploiement terminé ». Ensuite, créer la variable `DEPLOY_ENABLED`, supprimer `gha_deploy` de votre poste (pour en changer : nouvelle paire, nouvelle ligne `authorized_keys`, nouveau secret, retirer l'ancienne ligne) et pousser un commit ou relancer le dernier run de CI.
+- **`ignored: CI failure`** dans Recent Deliveries : normal, une CI rouge ne déploie pas.
+- **`deploy failed: ... Not possible to fast-forward`** : le clone a divergé (commit local). Faire le ménage (`git status`, `git log origin/main..`).
+- **`copie de travail modifiée : reconstruction annulée`** : fichier modifié à la main sur le serveur. `git status`, nettoyer, puis `touch .deploy-rebuild-requested`.
+- **Le build a échoué** : le drapeau est déjà effacé, rien ne réessaie tout seul. Corriger et repousser, ou `touch` du drapeau.
+- **Après une modification de `deploy/host/*.path` ou `*.service`** : rejouer l'étape 3. Le script `.sh`, lui, se met à jour par le push.
+- **Rotation du secret** : nouvelle valeur dans `deploy/webhook.env`, `docker compose up -d deploy`, puis la même valeur dans le webhook GitHub.
 
 ## Conventions de données
 
