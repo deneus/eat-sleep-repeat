@@ -4581,7 +4581,7 @@
                     ]
                   },
                   "readiness_score": {
-                    "description": "Score d'aptitude Fitbit. Bonne nuit = score > 70",
+                    "description": "Score d'aptitude affiché par Google Health (ex-Fitbit), relevé chaque matin. Bonne nuit = score > 70",
                     "anyOf": [
                       {
                         "type": "integer",
@@ -4594,6 +4594,7 @@
                     ]
                   },
                   "sleep_score": {
+                    "description": "Score de sommeil affiché par Google Health (valeur observée). Ne jamais y mettre sleep_score_estimated, calculé par le serveur",
                     "anyOf": [
                       {
                         "type": "integer",
@@ -4707,6 +4708,71 @@
                         "type": "number",
                         "minimum": -10,
                         "maximum": 10
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "respiratory_rate": {
+                    "description": "Fréquence respiratoire pendant le sommeil (respirations/min)",
+                    "anyOf": [
+                      {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "maximum": 60
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "time_in_bed_min": {
+                    "description": "Temps passé au lit, du coucher au lever (minutes)",
+                    "anyOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 1440
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "hrv_entropy": {
+                    "description": "Entropie de la VFC de la date du réveil (Google Health API : dailyHeartRateVariability.entropy, ~2.3 à 2.8). Entrée du score estimé ; ne jamais mettre 0 faute de valeur",
+                    "anyOf": [
+                      {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 10
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "awake_count": {
+                    "description": "Nombre de périodes d'éveil du résumé des stades (AWAKE count, éveils brefs compris). Entrée du score estimé. Différent de full_awakenings",
+                    "anyOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 200
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "full_awakenings": {
+                    "description": "Réveils complets : périodes d'éveil de 5 minutes ou plus (indicateur de qualité de Google Health)",
+                    "anyOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 100
                       },
                       {
                         "type": "null"
@@ -7364,6 +7430,7 @@
               "enum": [
                 "readiness_score",
                 "sleep_score",
+                "sleep_score_estimated",
                 "hrv_ms",
                 "resting_hr",
                 "sleep_duration_min",
@@ -7372,7 +7439,11 @@
                 "awake_min",
                 "spo2_avg",
                 "hr_sleep_avg",
-                "skin_temp_delta"
+                "skin_temp_delta",
+                "respiratory_rate",
+                "hrv_entropy",
+                "awake_count",
+                "full_awakenings"
               ]
             }
           },
@@ -7601,7 +7672,7 @@
                           ]
                         },
                         "readiness_score": {
-                          "description": "Score d'aptitude Fitbit. Bonne nuit = score > 70",
+                          "description": "Score d'aptitude affiché par Google Health (ex-Fitbit), relevé chaque matin. Bonne nuit = score > 70",
                           "anyOf": [
                             {
                               "type": "integer",
@@ -7614,6 +7685,7 @@
                           ]
                         },
                         "sleep_score": {
+                          "description": "Score de sommeil affiché par Google Health (valeur observée). Ne jamais y mettre sleep_score_estimated, calculé par le serveur",
                           "anyOf": [
                             {
                               "type": "integer",
@@ -7727,6 +7799,71 @@
                               "type": "number",
                               "minimum": -10,
                               "maximum": 10
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "respiratory_rate": {
+                          "description": "Fréquence respiratoire pendant le sommeil (respirations/min)",
+                          "anyOf": [
+                            {
+                              "type": "number",
+                              "exclusiveMinimum": 0,
+                              "maximum": 60
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "time_in_bed_min": {
+                          "description": "Temps passé au lit, du coucher au lever (minutes)",
+                          "anyOf": [
+                            {
+                              "type": "integer",
+                              "minimum": 0,
+                              "maximum": 1440
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "hrv_entropy": {
+                          "description": "Entropie de la VFC de la date du réveil (Google Health API : dailyHeartRateVariability.entropy, ~2.3 à 2.8). Entrée du score estimé ; ne jamais mettre 0 faute de valeur",
+                          "anyOf": [
+                            {
+                              "type": "number",
+                              "minimum": 0,
+                              "maximum": 10
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "awake_count": {
+                          "description": "Nombre de périodes d'éveil du résumé des stades (AWAKE count, éveils brefs compris). Entrée du score estimé. Différent de full_awakenings",
+                          "anyOf": [
+                            {
+                              "type": "integer",
+                              "minimum": 0,
+                              "maximum": 200
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "full_awakenings": {
+                          "description": "Réveils complets : périodes d'éveil de 5 minutes ou plus (indicateur de qualité de Google Health)",
+                          "anyOf": [
+                            {
+                              "type": "integer",
+                              "minimum": 0,
+                              "maximum": 100
                             },
                             {
                               "type": "null"

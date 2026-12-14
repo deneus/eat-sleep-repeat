@@ -1,4 +1,4 @@
-/** Régénère openapi.json à la racine du dépôt : npx tsx scripts/gen-openapi.ts */
+/** Régénère api/openapi.json : npx tsx scripts/gen-openapi.ts */
 import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { buildOpenApi } from '../src/api/openapi.js';

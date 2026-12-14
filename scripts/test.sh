@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
 # Lance la suite de tests dans Docker (même runtime Linux que la CI et la prod).
-# Arguments éventuels transmis à vitest. Installe les dépendances si node_modules est absent (CI).
+# Arguments éventuels transmis à vitest. Installe les dépendances si api/node_modules est absent (CI).
 set -eu
 # Git Bash (Windows) : ne pas réécrire les chemins /backups/... passés à Docker.
 export MSYS_NO_PATHCONV=1
@@ -12,7 +12,7 @@ if [ ! -f .env.test ]; then
 fi
 
 PREP="true"
-[ -d node_modules ] || PREP="npm ci --no-audit --no-fund"
+[ -d api/node_modules ] || PREP="npm ci --no-audit --no-fund"
 
 docker compose --env-file .env.test -f docker-compose.test.yml run --rm tests \
   sh -c "$PREP && npx tsc -p tsconfig.json --noEmit && npx vitest run $*"

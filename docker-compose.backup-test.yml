@@ -23,7 +23,7 @@ services:
     volumes: [bt_dst:/var/lib/postgresql]
 
   seeder:
-    build: .
+    build: ./api
     image: eat-sleep-repeat:latest
     environment:
       DATABASE_URL: postgres://jrs:${BT_DB_PASSWORD}@src-db:5432/journal
@@ -32,7 +32,7 @@ services:
       src-db: { condition: service_healthy }
 
   backup-src:
-    build: ./backup
+    build: ./deploy/backup
     image: eat-sleep-repeat-backup:latest
     environment: &bkenv
       PGHOST: src-db

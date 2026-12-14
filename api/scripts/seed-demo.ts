@@ -109,6 +109,8 @@ export async function seedDemo(from = '2026-11-30'): Promise<void> {
       deep_min: 70 - (i % 3) * 8, rem_min: 90, light_min: 230, awake_min: 40,
       resting_hr: 54 + (i === 3 ? 4 : 0), hrv_ms: i === 3 ? 28 : 41, spo2_avg: 95.5,
       external_awakenings: i === 5 ? 2 : 0,
+      time_in_bed_min: i === 3 ? 430 : 480, respiratory_rate: 14.2,
+      hrv_entropy: i === 3 ? 2.75 : 2.45, awake_count: i === 3 ? 7 : 4, full_awakenings: i === 3 ? 2 : 1,
       notes: DEMO,
       source: 'manual',
     });

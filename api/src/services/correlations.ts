@@ -79,8 +79,9 @@ function toNumber(v: ExportRow[string] | undefined): number | null {
 }
 
 export const TARGETS = [
-  'readiness_score', 'sleep_score', 'hrv_ms', 'resting_hr', 'sleep_duration_min', 'deep_min', 'rem_min',
-  'awake_min', 'spo2_avg', 'hr_sleep_avg', 'skin_temp_delta',
+  'readiness_score', 'sleep_score', 'sleep_score_estimated', 'hrv_ms', 'resting_hr', 'sleep_duration_min', 'deep_min',
+  'rem_min', 'awake_min', 'spo2_avg', 'hr_sleep_avg', 'skin_temp_delta', 'respiratory_rate', 'hrv_entropy',
+  'awake_count', 'full_awakenings',
 ] as const;
 
 export const CorrelationQuery = z

@@ -15,7 +15,8 @@ export type DatedRow = Row & { id: number };
 
 const NIGHT_COLS = `id, wake_date, bedtime, wake_time, sleep_duration_min, readiness_score, sleep_score,
   deep_min, rem_min, light_min, awake_min, resting_hr, hrv_ms, hr_sleep_avg, spo2_avg, skin_temp_delta,
-  external_awakenings, notes, source, recorded_at, time_source, field_times, created_at, updated_at`;
+  external_awakenings, respiratory_rate, time_in_bed_min, hrv_entropy, awake_count, full_awakenings,
+  sleep_score_estimated, notes, source, recorded_at, time_source, field_times, created_at, updated_at`;
 const BIPAP_COLS = `id, wake_date, usage_min, ahi, leak_avg, leak_p95, pressure_avg, events, source, notes,
   recorded_at, time_source, field_times, created_at, updated_at`;
 const FACTOR_COLS = `id, day, last_caffeine_at, caffeine_total_mg, nasal_congestion_evening, stress_evening,

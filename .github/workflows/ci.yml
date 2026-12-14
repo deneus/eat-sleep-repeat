@@ -17,7 +17,7 @@ jobs:
       - name: Tests dans Docker
         run: sh scripts/test.sh
       - name: Audit des dépendances de production
-        run: docker run --rm -v "$PWD:/app" -w /app node:26.13.0-alpine npm audit --omit=dev --audit-level=high
+        run: docker run --rm -v "$PWD/api:/app" -w /app node:26.13.0-alpine npm audit --omit=dev --audit-level=high
 
   backup-restore:
     name: Sauvegarde chiffrée -> restauration sur base vide
@@ -26,3 +26,35 @@ jobs:
       - uses: actions/checkout@v7
       - name: Construction des images et test de restauration
         run: sh scripts/test-backup-restore.sh
+
+  # Déploiement automatique : seulement sur un push vers main, après les deux jobs
+  # ci-dessus, et seulement si la variable de dépôt DEPLOY_ENABLED vaut true
+  # (Settings > Secrets and variables > Actions > Variables). Mise en place : README.
+  deploy:
+    name: Déploiement sur le VPS
+    needs: [tests, backup-restore]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    timeout-minutes: 20
+    steps:
+      - name: Lance deploy/deploy.sh sur le VPS (commande forcée de la clé)
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT || '22' }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          # Clé d'hôte épinglée : jamais StrictHostKeyChecking=no.
+          ssh -i ~/.ssh/deploy_key -p "$DEPLOY_PORT" \
+            -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile=~/.ssh/known_hosts \
+            "$DEPLOY_USER@$DEPLOY_HOST" "$GITHUB_SHA"

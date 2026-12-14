@@ -22,7 +22,7 @@ services:
     # Aucun port publié.
 
   app:
-    build: .
+    build: ./api
     image: eat-sleep-repeat:latest
     restart: unless-stopped
     environment:
@@ -53,14 +53,14 @@ services:
       - "443:443"
       - "443:443/udp"
     volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
     depends_on: [app]
     networks: [edge]
 
   backup:
-    build: ./backup
+    build: ./deploy/backup
     image: eat-sleep-repeat-backup:latest
     restart: unless-stopped
     environment:

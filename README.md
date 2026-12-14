@@ -5,7 +5,7 @@ Journal repas / sommeil.
 Backend auto-hébergé où Claude (depuis claude.ai) écrit et lit les repas, nutriments, nuits, sport, facteurs du jour et données BiPAP de Denis, pour chercher des corrélations entre alimentation et qualité de nuit.
 
 - **API REST** `/api/v1` : source de vérité, utilisable par des scripts d'import.
-- **Serveur MCP distant** `/mcp` (Streamable HTTP) : 25 outils pour claude.ai. Ajout du connecteur : voir [CONNECTEUR.md](CONNECTEUR.md).
+- **Serveur MCP distant** `/mcp` (Streamable HTTP) : 25 outils pour claude.ai. Ajout du connecteur : voir [docs/CONNECTEUR.md](docs/CONNECTEUR.md).
 - PostgreSQL 19, Node.js 26 LTS, TypeScript, SDK MCP officiel v2, Caddy (HTTPS automatique), sauvegardes quotidiennes chiffrées avec age.
 
 ```
@@ -15,7 +15,24 @@ claude.ai ──HTTPS──> Caddy ──> app (Node) ──> PostgreSQL
 scripts d'import ─────┘                     backup (pg_dump | age) -> ./backups
 ```
 
-L'API et le serveur MCP tournent dans le même processus et partagent la même couche de services (`src/services`) : mêmes validations, même journal d'audit. Les outils MCP appellent ces services directement au lieu de repasser par HTTP (la spécification prévoyait des appels à l'API REST ; le résultat est identique, sans un aller-retour réseau ni un second jeton).
+L'API et le serveur MCP tournent dans le même processus et partagent la même couche de services (`api/src/services`) : mêmes validations, même journal d'audit. Les outils MCP appellent ces services directement au lieu de repasser par HTTP (la spécification prévoyait des appels à l'API REST ; le résultat est identique, sans un aller-retour réseau ni un second jeton).
+
+## Structure du dépôt
+
+```
+eat-sleep-repeat/
+├── api/            Backend : API REST + serveur MCP (Node/TypeScript), migrations SQL, tests, scripts (démo, purge, import, OpenAPI), Dockerfile
+├── mobile-app/     Application mobile (pas encore commencée)
+├── web/            Site ou application web (pas encore commencé)
+├── deploy/         Exploitation : Caddyfile, image de sauvegarde (backup/), script de déploiement
+├── docs/           Documentation : ajout du connecteur claude.ai (CONNECTEUR.md)
+├── scripts/        Scripts du dépôt : tests dans Docker, test sauvegarde -> restauration
+├── docker-compose.yml               Production (db, app, caddy, backup)
+├── docker-compose.test.yml          Base et conteneur de tests
+└── docker-compose.backup-test.yml   Test de bout en bout des sauvegardes
+```
+
+Les commandes `docker compose` et `sh scripts/...` se lancent depuis la racine. Les commandes `npm`/`npx` du backend se lancent dans `api/`. Une future application mobile ou web sera un client de l'API (`/api/v1`, jeton `API_TOKENS`), dans son propre dossier, avec son propre service dans `docker-compose.yml` si elle doit être servie par le VPS.
 
 ## Installation sur le VPS (Ubuntu)
 
@@ -62,14 +79,79 @@ curl -s https://$DOMAIN/health               # {"status":"ok"}
 
 Les migrations s'appliquent au démarrage de `app`. Les données PostgreSQL sont dans le volume nommé `eat-sleep-repeat_pgdata` : elles survivent à `docker compose down`, à un `kill` et aux redémarrages. Ne jamais lancer `docker compose down -v` (supprime les volumes).
 
-Mise à jour : `git pull && docker compose up -d --build`.
+Mise à jour manuelle : `git pull && docker compose up -d --build` (ou `sh deploy/deploy.sh <sha>`, qui fait en plus une sauvegarde avant). Une fois le déploiement automatique en place, un push sur `main` suffit.
+
+## Déploiement automatique (GitHub Actions -> VPS)
+
+Après chaque push sur `main`, si les deux jobs de test passent, le job `deploy` de `.github/workflows/ci.yml` se connecte en SSH au VPS et lance `deploy/deploy.sh` avec le SHA du commit. Le script :
+
+- prend un verrou (un seul déploiement à la fois) ;
+- refuse si le dépôt du VPS n'est pas sur `main` ou si des fichiers suivis ont été modifiés à la main ;
+- fait `git fetch` puis une **avance rapide** sur ce SHA : un vieux run relancé ne fait jamais revenir en arrière ;
+- lance une **sauvegarde chiffrée** si le service `backup` tourne (les migrations s'appliquent au démarrage de `app`) et annule le déploiement si elle échoue ;
+- lance `docker compose up -d --build --wait` : le job passe au rouge si les services ne sont pas sains en 180 s ;
+- ne touche jamais aux volumes (pas de `down -v`, pas de `prune --volumes`, pas de `git clean`).
+
+Le job est **désactivé** tant que la variable de dépôt `DEPLOY_ENABLED` ne vaut pas `true` : la CI reste verte avant que le VPS existe.
+
+### Mise en place (une fois)
+
+**1. Sur le VPS : un utilisateur dédié qui possède le dépôt.** Le groupe `docker` équivaut à root sur la machine : c'est pour ça que la clé de GitHub sera limitée à une seule commande (étape 3).
+
+```sh
+sudo adduser --disabled-password --gecos "" deploy
+sudo usermod -aG docker deploy
+sudo -iu deploy
+# Clé de lecture du dépôt GitHub (privé) depuis le VPS :
+ssh-keygen -t ed25519 -f ~/.ssh/github_read -N "" -C "vps lecture eat-sleep-repeat"
+cat ~/.ssh/github_read.pub
+#   -> GitHub : dépôt > Settings > Deploy keys > Add deploy key, sans « Allow write access »
+printf 'Host github.com\n  IdentityFile ~/.ssh/github_read\n  IdentitiesOnly yes\n' >> ~/.ssh/config
+chmod 600 ~/.ssh/config
+git clone git@github.com:deneus/eat-sleep-repeat.git   # accepter l'empreinte après l'avoir comparée à celles publiées par GitHub
+```
+
+Puis suivre « Installation sur le VPS » ci-dessus dans `/home/deploy/eat-sleep-repeat`, en tant que `deploy` (le `sudo install ... backups` se fait depuis votre compte admin).
+
+**2. Sur votre poste : la clé que GitHub Actions utilisera.**
+
+```sh
+ssh-keygen -t ed25519 -f gha_deploy -N "" -C "github-actions eat-sleep-repeat"
+```
+
+**3. Sur le VPS : autoriser cette clé pour une seule commande.** Ajouter une ligne à `/home/deploy/.ssh/authorized_keys` (droits 600), avec le contenu de `gha_deploy.pub` :
+
+```
+restrict,command="sh /home/deploy/eat-sleep-repeat/deploy/deploy.sh" ssh-ed25519 AAAA... github-actions eat-sleep-repeat
+```
+
+`restrict` coupe le terminal, les redirections de ports et l'agent ; `command=` remplace toute commande envoyée par celle-ci (le SHA arrive dans `SSH_ORIGINAL_COMMAND`). Si le secret fuit, il permet seulement de redéployer un commit déjà présent sur `main`.
+
+Le port SSH doit rester joignable depuis Internet (les adresses des runners GitHub changent) : authentification par clé seulement (`PasswordAuthentication no` dans `sshd_config`).
+
+**4. Épingler la clé d'hôte du VPS.** Sur votre poste : `ssh-keyscan -t ed25519 <hôte> > known_hosts_vps` (ou `-p <port>` si le port n'est pas 22). Vérifier que `ssh-keygen -lf known_hosts_vps` affiche la même empreinte que `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` lancé sur le VPS.
+
+**5. Sur GitHub** (dépôt > Settings > Secrets and variables > Actions) :
+
+| Nom | Type | Valeur |
+|---|---|---|
+| `DEPLOY_SSH_KEY` | Secret | contenu de `gha_deploy` (clé **privée**) |
+| `DEPLOY_KNOWN_HOSTS` | Secret | contenu de `known_hosts_vps` |
+| `DEPLOY_HOST` | Secret | nom ou IP du VPS |
+| `DEPLOY_USER` | Secret | `deploy` |
+| `DEPLOY_PORT` | Secret (facultatif) | port SSH si ce n'est pas 22 |
+| `DEPLOY_ENABLED` | Variable | `true` |
+
+Puis supprimer `gha_deploy` de votre poste (pour en changer : nouvelle paire, nouvelle ligne `authorized_keys`, nouveau secret, retirer l'ancienne ligne).
+
+**6. Essai à la main avant d'activer** : `ssh -i gha_deploy deploy@<hôte> $(git rev-parse origin/main)` doit afficher les étapes puis « déploiement terminé ». Ensuite, relancer le dernier run de CI ou pousser un commit.
 
 ## Conventions de données
 
 - **Horodatage de chaque donnée** : tout ce qui est stocké porte une heure et sa provenance (`time_source`) : `photo` (heure de prise de la photo, si Claude la voit sur l'image ou la reçoit avec), sinon `chat` (heure donnée par Denis), sinon `received` (heure de réception par le serveur, quand aucune heure n'est fournie), ou `import` (heure lue dans un fichier importé). Repas, séances et pratiques : l'heure de l'événement (`eaten_at`, `started_at`, `done_at`) devient facultative et vaut l'heure de réception si absente. Nuits, BiPAP et facteurs : `recorded_at` (dernière saisie) et `field_times`, l'heure et la provenance de chaque champ, car ces lignes se complètent en plusieurs fois. Chaque prise de médicament ou complément a un `taken_at`, par défaut l'heure de la saisie. Les recettes ne sont pas des événements : elles gardent `created_at` / `updated_at`. Le journal d'audit garde en plus l'heure serveur de chaque écriture.
 - **Jour** : date locale `Europe/Amsterdam`. Toutes les heures sont stockées en `timestamptz`. Une heure envoyée sans décalage (`2026-12-12T19:30`) est lue en heure locale ; avec décalage (`+01:00`, `Z`), c'est l'instant exact. Heure inexistante (passage à l'heure d'été, 02:30 le dernier dimanche de mars) : avancée d'une heure. Heure ambiguë (02:30 le dernier dimanche d'octobre) : première occurrence (heure d'été).
-- **Nuit** : rattachée à la date du **réveil** (`wake_date`). La nuit du 12 au 13 a `wake_date = 13`. Le réveil doit tomber ce jour-là, le coucher la veille ou le jour même. **Bonne nuit = `readiness_score` > 70.**
-- **Nutriments** : chaque valeur est une fourchette `{min, max, best}` avec `min <= best <= max`. Clés autorisées : voir `NUTRIENT_KEYS` dans `src/schemas.ts` (ajouter une clé là suffit : validation, totaux, export et corrélations suivent). Une clé inconnue est refusée.
+- **Nuit** : rattachée à la date du **réveil** (`wake_date`). La nuit du 12 au 13 a `wake_date = 13`. Le réveil doit tomber ce jour-là, le coucher la veille ou le jour même. **Bonne nuit = `readiness_score` > 70.** Panel relevé chaque matin : score d'aptitude (`readiness_score`) et score de sommeil (`sleep_score`) affichés par Google Health, coucher, lever, durée, stades (léger, profond, paradoxal, éveil), temps au lit, VFC (`hrv_ms`) et son entropie (`hrv_entropy`), FC au repos et pendant le sommeil, SpO2, fréquence respiratoire, variation de température, nombre de périodes d'éveil du résumé des stades (`awake_count`, brèves comprises) et réveils complets de 5 min ou plus (`full_awakenings`).
+- **Nutriments** : chaque valeur est une fourchette `{min, max, best}` avec `min <= best <= max`. Clés autorisées : voir `NUTRIENT_KEYS` dans `api/src/schemas.ts` (ajouter une clé là suffit : validation, totaux, export et corrélations suivent). Une clé inconnue est refusée.
 - **Confiance** : `A` recette pesée, `B` recette connue et portion estimée, `C` photo seule. En `C`, chaque fourchette doit être ouverte (`min < max`), sauf une valeur nulle `0/0/0` (ex. caféine d'une salade). Un repas tiré d'une recette reçoit `A` s'il est pesé, sinon `B` (ou `C` si la recette est elle-même en `C`).
 - **Repas depuis une recette** : `recipe_id` + `servings_eaten` sans `nutrients` = nutriments de la recette multipliés par les portions. Changer les portions plus tard recalcule.
 - **Suppression** : logique (`deleted_at`). Les upserts par date (`PUT /nights`, `/bipap`, `/factors`) réactivent une ligne supprimée.
@@ -83,6 +165,8 @@ Mise à jour : `git pull && docker compose up -d --build`.
 
 ### Champs calculés (jamais saisis)
 
+- `sleep_score_estimated` (nuit) : score de sommeil estimé, méthode **`sleep_score@1`** reverse-engineerée dans Personal-GoogleHealth (`docs/sleep-score-formula.md`) : `50 × min(1, endormi / 511) + 44,883 + 16,994 × (profond + paradoxal) / endormi - 4,948 × hrv_entropy - 1,104 × awake_count`, bornée à 0-100, où endormi = léger + profond + paradoxal (jamais `sleep_duration_min`). Colonne générée par PostgreSQL : recalculée à chaque écriture, refusée en saisie, **nulle si une entrée manque** (jamais de score partiel). Erreur de généralisation mesurée : 1,23 point sur 41 nuits notées de 74 à 88 ; c'est une estimation de l'application, pas le score Google, qui reste dans `sleep_score` (valeur relevée). Changer la formule = une nouvelle colonne `sleep_score@2`, pas une modification.
+
 - `moon_phase` (0 = nouvelle lune, 0.5 = pleine lune) et `moon_illumination` (0-1), calculés avec astronomy-engine à **minuit local entre J et J+1**, au milieu de la nuit analysée.
 - `last_meal_to_bed_min` : du dernier repas au coucher de la nuit J -> J+1. Fenêtre : du réveil du jour J (ou 00:00 si inconnu) jusqu'au coucher. Une collation à 00:30 avant un coucher à 01:15 compte pour cette nuit, même si sa date locale (pour les totaux nutritionnels) est J+1.
 - `dinner_share_kcal` : énergie (`best`) des repas `dinner` / énergie du jour.
@@ -93,11 +177,11 @@ Mise à jour : `git pull && docker compose up -d --build`.
 
 ### Alignement de l'export
 
-La ligne du jour **J** contient les repas, le sport et les facteurs du jour J, et la nuit **J -> J+1** (`nights.wake_date = J+1`, colonnes `night_*`), ainsi que la BiPAP de cette même nuit (`bipap_*`). Le décalage est d'un jour calendaire, jamais de 24 h : il reste juste aux changements d'heure (testé sur les nuits du 28-29 mars et du 24-25 octobre 2026 dans `test/export.test.ts`).
+La ligne du jour **J** contient les repas, le sport et les facteurs du jour J, et la nuit **J -> J+1** (`nights.wake_date = J+1`, colonnes `night_*`), ainsi que la BiPAP de cette même nuit (`bipap_*`). Le décalage est d'un jour calendaire, jamais de 24 h : il reste juste aux changements d'heure (testé sur les nuits du 28-29 mars et du 24-25 octobre 2026 dans `api/test/export.test.ts`).
 
 ## API REST
 
-Préfixe `/api/v1`, JSON, `Authorization: Bearer <API_TOKEN>`, erreurs `application/problem+json` (avec `errors: [{field, message, expected}]`), pagination par curseur (`limit`, `cursor` -> `next_cursor`). La spécification complète est dans [`openapi.json`](openapi.json), aussi servie sur `GET /api/v1/openapi.json`.
+Préfixe `/api/v1`, JSON, `Authorization: Bearer <API_TOKEN>`, erreurs `application/problem+json` (avec `errors: [{field, message, expected}]`), pagination par curseur (`limit`, `cursor` -> `next_cursor`). La spécification complète est dans [`api/openapi.json`](api/openapi.json), aussi servie sur `GET /api/v1/openapi.json`.
 
 | Méthode | Route | Rôle |
 |---|---|---|
@@ -133,7 +217,7 @@ curl -s -H "Authorization: Bearer $API_TOKEN" "https://$DOMAIN/api/v1/export/dai
 
 ### Corrélations
 
-`GET /stats/correlations` calcule, pour chaque variable numérique du jour J, le coefficient de Spearman avec une mesure de la nuit J -> J+1 (`target` : `readiness_score` par défaut, ou `sleep_score`, `hrv_ms`, `resting_hr`, `sleep_duration_min`, `deep_min`, `rem_min`, `awake_min`, `spo2_avg`, `hr_sleep_avg`, `skin_temp_delta`), sur les paires complètes, avec `n` et un intervalle de confiance à 95 % (transformation de Fisher, erreur type `sqrt(1.06/(n-3))`).
+`GET /stats/correlations` calcule, pour chaque variable numérique du jour J, le coefficient de Spearman avec une mesure de la nuit J -> J+1 (`target` : `readiness_score` par défaut, ou `sleep_score`, `sleep_score_estimated`, `hrv_ms`, `resting_hr`, `sleep_duration_min`, `deep_min`, `rem_min`, `awake_min`, `spo2_avg`, `hr_sleep_avg`, `skin_temp_delta`, `respiratory_rate`, `hrv_entropy`, `awake_count`, `full_awakenings`), sur les paires complètes, avec `n` et un intervalle de confiance à 95 % (transformation de Fisher, erreur type `sqrt(1.06/(n-3))`).
 
 - Sous `n` = 20 jours appariés, une variable n'a ni `rho` ni intervalle : elle apparaît dans `insufficient_n`, et `conclusive` vaut `false` si aucune variable n'atteint le seuil.
 - Les autres mesures de la même nuit (`night_*`) sont exclues des variables explicatives : ce sont des résultats, pas des causes. `weekday` et `moon_phase` (circulaires) sont aussi exclues ; la lune passe par `moon_illumination`.
@@ -159,14 +243,14 @@ Tant qu'aucun import automatique n'existe, la saisie passe par les outils MCP (`
 
 **CSV** (`Content-Type: text/csv`, séparateur `,` ou `;`, décimales `.` ou `,`) : en-têtes = noms des champs. Cellule vide = champ non modifié ; `null` = champ vidé.
 
-- `POST /import/health?kind=nights` : `wake_date` + champs de nuit (`bedtime`, `wake_time`, `sleep_duration_min`, `readiness_score`, `sleep_score`, `deep_min`, `rem_min`, `light_min`, `awake_min`, `resting_hr`, `hrv_ms`, `hr_sleep_avg`, `spo2_avg`, `skin_temp_delta`, `external_awakenings`, `notes`)
+- `POST /import/health?kind=nights` : `wake_date` + champs de nuit (`bedtime`, `wake_time`, `sleep_duration_min`, `readiness_score`, `sleep_score`, `deep_min`, `rem_min`, `light_min`, `awake_min`, `resting_hr`, `hrv_ms`, `hr_sleep_avg`, `spo2_avg`, `skin_temp_delta`, `external_awakenings`, `respiratory_rate`, `time_in_bed_min`, `hrv_entropy`, `awake_count`, `full_awakenings`, `notes`)
 - `?kind=workouts` : `started_at`, `type`, `duration_min`, `intensity` (`low`/`moderate`/`high`), `avg_hr`, `calories`, `notes`
 - `?kind=factors` : `day` + champs de facteurs
 - `POST /import/bipap` : `wake_date`, `usage_min`, `ahi`, `leak_avg`, `leak_p95`, `pressure_avg`, `events` (JSON), `notes`
 
 ### Script d'ingestion d'un export manuel
 
-`scripts/import-file.ts` renomme les colonnes d'un fichier source vers les colonnes canoniques, décale les dates si besoin, convertit les durées `h:mm[:ss]` en minutes, puis envoie à l'API :
+`api/scripts/import-file.ts` renomme les colonnes d'un fichier source vers les colonnes canoniques, décale les dates si besoin, convertit les durées `h:mm[:ss]` en minutes, puis envoie à l'API :
 
 ```sh
 export API_URL=https://$DOMAIN API_TOKEN=...
@@ -175,7 +259,7 @@ docker run --rm -e API_URL -e API_TOKEN -v "$PWD:/data:ro" eat-sleep-repeat:late
   node dist/scripts/import-file.js --kind nights --file /data/nuits.csv --dry-run
 ```
 
-Options : `--map "Colonne source=champ,..."`, `--date-shift N`, `--duration-to-min col1,col2`, `--only-mapped`, `--dry-run` (affiche le CSV canonique sans rien envoyer). Le script peut aussi tourner sur votre poste : `npx tsx scripts/import-file.ts ...`.
+Options : `--map "Colonne source=champ,..."`, `--date-shift N`, `--duration-to-min col1,col2`, `--only-mapped`, `--dry-run` (affiche le CSV canonique sans rien envoyer). Le script peut aussi tourner sur votre poste, depuis `api/` : `npx tsx scripts/import-file.ts ...`.
 
 ### État des sources automatiques (recherche du 12 décembre 2026, à reconfirmer)
 
@@ -214,7 +298,7 @@ Plusieurs jetons peuvent être valides en même temps (séparés par des virgule
 
 **API** : ajouter le nouveau jeton (`API_TOKENS=<ancien>,<nouveau>`), `docker compose up -d app`, mettre à jour les scripts clients, retirer l'ancien, `docker compose up -d app`.
 
-**MCP** : même principe, mais claude.ai ne permet pas de modifier l'authentification d'un connecteur : le supprimer et le recréer avec le nouveau jeton (voir [CONNECTEUR.md](CONNECTEUR.md)).
+**MCP** : même principe, mais claude.ai ne permet pas de modifier l'authentification d'un connecteur : le supprimer et le recréer avec le nouveau jeton (voir [docs/CONNECTEUR.md](docs/CONNECTEUR.md)).
 
 Le journal d'audit enregistre l'empreinte courte du jeton utilisé (`api:1a2b3c4d`, `mcp:...`), ce qui montre quand l'ancien jeton n'est plus utilisé :
 
@@ -247,14 +331,14 @@ Tout tourne dans Docker (runtime Linux identique à la CI et à la prod) :
 
 ```sh
 sh scripts/test.sh                 # typecheck + 72 tests sur un vrai PostgreSQL (crée .env.test au 1er lancement)
-sh scripts/test.sh test/export.test.ts
+sh scripts/test.sh test/export.test.ts   # chemin relatif à api/
 sh scripts/test-backup-restore.sh  # cycle sauvegarde -> restauration
-docker run --rm -v "$PWD:/app" -w /app node:26.13.0-alpine npx tsx scripts/gen-openapi.ts   # régénère openapi.json
+docker run --rm -v "$PWD/api:/app" -w /app node:26.13.0-alpine npx tsx scripts/gen-openapi.ts   # régénère api/openapi.json
 ```
 
-Un test échoue si `openapi.json` n'est plus à jour. La CI GitHub Actions (`.github/workflows/ci.yml`) lance les deux scripts et `npm audit`.
+Un test échoue si `api/openapi.json` n'est plus à jour. La CI GitHub Actions (`.github/workflows/ci.yml`) lance les deux scripts et `npm audit`.
 
-Organisation : `src/schemas.ts` (validation), `src/services/*` (logique métier), `src/api/routes.ts` (registre des routes, source de l'OpenAPI), `src/mcp/server.ts` (outils MCP), `migrations/*.sql`, `backup/` (image de sauvegarde), `scripts/` (démo, purge, import, tests).
+Organisation du backend (`api/`) : `src/schemas.ts` (validation), `src/services/*` (logique métier), `src/api/routes.ts` (registre des routes, source de l'OpenAPI), `src/mcp/server.ts` (outils MCP), `migrations/*.sql`, `scripts/` (démo, purge, import, OpenAPI), `test/`. Voir aussi « Structure du dépôt » en haut de ce fichier.
 
 ## Limites connues
 

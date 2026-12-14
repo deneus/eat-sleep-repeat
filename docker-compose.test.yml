@@ -22,7 +22,7 @@ services:
     image: node:26.13.0-alpine
     working_dir: /app
     volumes:
-      - .:/app
+      - ./api:/app
     environment:
       DATABASE_URL: postgres://jrs:${TEST_DB_PASSWORD}@db-test:5432/jrs_test
       NODE_ENV: test

@@ -260,7 +260,8 @@ export type ExportRow = Record<string, string | number | boolean | null>;
 const NIGHT_EXPORT = [
   'bedtime', 'wake_time', 'sleep_duration_min', 'readiness_score', 'sleep_score', 'deep_min', 'rem_min',
   'light_min', 'awake_min', 'resting_hr', 'hrv_ms', 'hr_sleep_avg', 'spo2_avg', 'skin_temp_delta',
-  'external_awakenings',
+  'external_awakenings', 'respiratory_rate', 'time_in_bed_min', 'hrv_entropy', 'awake_count', 'full_awakenings',
+  'sleep_score_estimated',
 ] as const;
 const BIPAP_EXPORT = ['usage_min', 'ahi', 'leak_avg', 'leak_p95', 'pressure_avg'] as const;
 const FACTOR_EXPORT = [
@@ -442,6 +443,10 @@ function missingFor(day: string, p: PeriodData): string[] {
   if (!n) out.push(`night(wake_date=${wake})`);
   else {
     if (n.readiness_score === null || n.readiness_score === undefined) out.push(`night.readiness_score(wake_date=${wake})`);
+    if (n.sleep_score === null || n.sleep_score === undefined) out.push(`night.sleep_score(wake_date=${wake})`);
+    if ([n.light_min, n.deep_min, n.rem_min].some((v) => v === null || v === undefined)) {
+      out.push(`night.sleep_stages(wake_date=${wake})`);
+    }
     if (!n.bedtime) out.push(`night.bedtime(wake_date=${wake})`);
     if (!n.wake_time) out.push(`night.wake_time(wake_date=${wake})`);
   }

@@ -52,6 +52,8 @@ const INSTRUCTIONS = `eat-sleep-repeat : journal repas / sommeil de Denis (fusea
 - Ce que Denis fait le soir (après 20h surtout) : log_activity, une entrée par activité (télé, téléphone, ordinateur, jeux, lecture, travail, discussion, ménage, sortie, musique/podcast). Type et stimulation déduits sans demander. Une phrase comme "20h30 série, 22h lecture, dodo 23h15" donne deux activités ; sans heure de fin, chacune dure jusqu'à la suivante ou au coucher (log_night bedtime).
 - Acupression, auto-massage, respiration, méditation, étirements, bain chaud, douche froide... : log_practice, une entrée par pratique, type déduit sans demander. Pratique lors d'un réveil nocturne : mettre l'heure réelle, elle sera rattachée à la nuit.
 - Une nuit est rattachée à la date du réveil (wake_date). Bonne nuit = readiness_score > 70.
+- Chaque matin, relever le panel complet de la nuit avec log_night (captures de l'application Google Health, ou connecteur Google Health s'il est disponible) : score d'aptitude (readiness_score), score de sommeil affiché (sleep_score), coucher et lever, durée, minutes léger / profond / paradoxal / éveil, temps au lit, VFC (hrv_ms), FC au repos et pendant le sommeil, SpO2, fréquence respiratoire, variation de température, réveils complets de 5 min ou plus (full_awakenings). hrv_entropy et awake_count ne sont pas affichés dans l'application : ils viennent seulement de l'API Google Health (dailyHeartRateVariability.entropy, nombre d'entrées AWAKE du résumé des stades) ; ne pas les chercher sur une capture ni les deviner. Ne remplir que ce qui est lisible ou fourni, ne rien estimer.
+- sleep_score_estimated (méthode sleep_score@1) est calculé par le serveur à partir des stades, de hrv_entropy et de awake_count ; il est absent si une de ces entrées manque. C'est une estimation, pas le score de Google : toujours la présenter comme telle, et ne jamais la recopier dans sleep_score.
 - Alignement d'analyse : jour J (repas, sport, facteurs) contre la nuit J -> J+1 (wake_date = J+1).
 - Horodatage : tout ce qui est enregistré porte une heure. Priorité 1 : l'heure de la photo, si elle est visible (horloge, écran de l'appareil, date sur l'image) ou fournie avec l'image -> time_source=photo. Priorité 2 : l'heure donnée par Denis dans le chat ("ce midi", "hier vers 22h") -> time_source=chat. Sinon, ne pas inventer d'heure : laisser le champ vide, le serveur met l'heure de réception (time_source=received).
 - Utiliser get_missing_data pour savoir quoi demander à Denis.
@@ -205,7 +207,7 @@ export function buildMcpServer(actor: string): McpServer {
     {
       title: 'Enregistrer une nuit',
       description:
-        "Enregistre ou complète la nuit qui se termine le jour wake_date (nuit du 12 au 13 : wake_date = 13). Upsert partiel : seuls les champs envoyés sont modifiés, null vide un champ. Renvoie la nuit stockée.",
+        "Enregistre ou complète la nuit qui se termine le jour wake_date (nuit du 12 au 13 : wake_date = 13) : score d'aptitude, score de sommeil, stades, VFC et entropie, FC, SpO2, respiration, température, éveils. Upsert partiel : seuls les champs envoyés sont modifiés, null vide un champ. Renvoie la nuit stockée, avec sleep_score_estimated (sleep_score@1) calculé par le serveur quand les stades, hrv_entropy et awake_count sont connus.",
       inputSchema: NightWithDate,
       annotations: UPSERT,
     },
@@ -351,7 +353,7 @@ export function buildMcpServer(actor: string): McpServer {
     'get_missing_data',
     {
       title: 'Données manquantes',
-      description: "Liste, pour chaque jour d'une période, les données et champs manquants (repas, dîner, facteurs clés, nuit suivante, score d'aptitude, BiPAP), pour savoir quoi demander.",
+      description: "Liste, pour chaque jour d'une période, les données et champs manquants (repas, dîner, facteurs clés, nuit suivante, score d'aptitude, score de sommeil, stades, BiPAP), pour savoir quoi demander.",
       inputSchema: RangeOnly,
       annotations: READ,
     },

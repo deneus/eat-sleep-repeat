@@ -27,7 +27,7 @@ Ce guide s'appuie sur la documentation développeur des connecteurs Claude, lue 
 - Un seul utilisateur : un jeton aléatoire de 48 caractères, en HTTPS, avec limitation des échecs d'authentification, protège autant qu'un serveur OAuth maison, avec beaucoup moins de code à maintenir. Il n'y a pas de page de connexion à attaquer.
 - Le SDK MCP v2 a gelé et déprécié ses briques de serveur d'autorisation (`@modelcontextprotocol/server-legacy/auth`) et recommande un fournisseur d'identité dédié.
 - **Contrepartie** : le jeton n'expire pas tout seul, et claude.ai ne permet pas de modifier l'authentification d'un connecteur déjà ajouté. Pour changer de jeton, il faut supprimer le connecteur et le recréer (voir « Rotation » plus bas).
-- La vérification du jeton est isolée dans `src/auth.ts` (`TokenVerifier`) : passer à OAuth plus tard (Keycloak, Authentik, Auth0...) ne touche qu'à cet endroit et à la route `/mcp`.
+- La vérification du jeton est isolée dans `api/src/auth.ts` (`TokenVerifier`) : passer à OAuth plus tard (Keycloak, Authentik, Auth0...) ne touche qu'à cet endroit et à la route `/mcp`.
 
 ## Étapes
 
@@ -77,7 +77,7 @@ Coller ce message dans la conversation :
 
 > Crée une recette « Dahl test » (4 portions, 420 kcal par portion, confiance A). Enregistre pour aujourd'hui un petit-déjeuner (porridge, photo et notes), un déjeuner (salade, photo seule) et un dîner d'une portion et demie du dahl. Enregistre la nuit de cette nuit (réveil demain, coucher 23 h, score d'aptitude 74), une séance de course de 40 minutes à 18 h d'intensité modérée, et les facteurs du jour (caféine 160 mg, dernier café à 14 h, stress 1). Puis montre-moi la journée avec get_day.
 
-Résultat attendu : `get_day` renvoie 3 repas, les totaux, la séance, les facteurs, la nuit suivante (`night_after`) et `good_night: true`. Le même scénario est automatisé dans `test/mcp.test.ts` contre un serveur local ; c'est le test depuis claude.ai qui reste à faire.
+Résultat attendu : `get_day` renvoie 3 repas, les totaux, la séance, les facteurs, la nuit suivante (`night_after`) et `good_night: true`. Le même scénario est automatisé dans `api/test/mcp.test.ts` contre un serveur local ; c'est le test depuis claude.ai qui reste à faire.
 
 Pour nettoyer ensuite : `delete_meal` sur les trois repas, ou via l'API.
 
@@ -92,7 +92,7 @@ Le journal d'audit enregistre l'empreinte courte du jeton utilisé (`mcp:1a2b3c4
 
 ## Filtrage réseau optionnel
 
-La documentation Anthropic publie les plages IP sortantes utilisées pour joindre les serveurs MCP : `160.79.104.0/21` et `153.61.208.0/20`. Elles sont partagées par tous les clients d'Anthropic : ce filtrage réduit le bruit (robots, scans) mais ne remplace pas le jeton. Pour l'activer, remplacer dans le `Caddyfile` la ligne `@app path /health /api/v1/* /mcp` par :
+La documentation Anthropic publie les plages IP sortantes utilisées pour joindre les serveurs MCP : `160.79.104.0/21` et `153.61.208.0/20`. Elles sont partagées par tous les clients d'Anthropic : ce filtrage réduit le bruit (robots, scans) mais ne remplace pas le jeton. Pour l'activer, remplacer dans `deploy/Caddyfile` la ligne `@app path /health /api/v1/* /mcp` par :
 
 ```
 @mcp {

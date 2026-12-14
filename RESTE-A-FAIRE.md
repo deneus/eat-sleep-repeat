@@ -2,7 +2,7 @@
 
 ## Nom du projet
 
-- Projet renommé **eat-sleep-repeat** le 12 décembre 2026 (code, Compose, images, serveur MCP, docs). Reste : renommer le dossier local `journal-repas-sommeil` (session Claude Code fermée) et nommer le dépôt GitHub ainsi à sa création.
+- Projet renommé **eat-sleep-repeat** le 12 décembre 2026 (code, Compose, images, serveur MCP, docs, dossier local). Dépôt GitHub : `deneus/eat-sleep-repeat`.
 
 ## À brainstormer avec Fable : relances proactives de Claude (friction minimale)
 
@@ -22,9 +22,10 @@ Questions à trancher pendant le brainstorm :
 
 ## Déploiement et vérifications
 
-- Déployer sur le VPS (README), puis ajouter le connecteur dans claude.ai et faire le test d'acceptation (CONNECTEUR.md). Pas encore fait.
+- Déployer sur le VPS (README), puis ajouter le connecteur dans claude.ai et faire le test d'acceptation (docs/CONNECTEUR.md). Pas encore fait.
 - Vérifier que claude.ai propose bien l'authentification par en-tête pour un connecteur personnalisé (lu dans la doc, pas vu dans l'interface).
-- Lancer la CI une fois le dépôt poussé sur GitHub (jamais exécutée).
+- CI : verte au premier push sur GitHub (14 décembre 2026).
+- Déploiement automatique : workflow et `deploy/deploy.sh` écrits, jamais exécutés. À faire : mise en place sur le VPS (README, « Déploiement automatique »), essai à la main, puis `DEPLOY_ENABLED=true`.
 - Mettre en place une copie des sauvegardes hors du VPS.
 
 ## Données à fournir par Denis
