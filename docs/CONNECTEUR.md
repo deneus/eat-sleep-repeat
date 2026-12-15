@@ -19,7 +19,7 @@ Ce guide s'appuie sur la documentation développeur des connecteurs Claude, lue 
 | Noms d'en-tête acceptés sans validation : `authorization`, `x-api-key`, `x-auth-token` | `authorization` |
 | Réponse d'outil d'environ 150 000 caractères au plus | Réponses plafonnées à 140 000 caractères, export paginé par 60 jours |
 | Délai par appel d'outil : 240 s | Les outils répondent en moins d'une seconde sur ce volume |
-| Annotations `title`, `readOnlyHint`, `destructiveHint` | Présentes sur les 27 outils |
+| Annotations `title`, `readOnlyHint`, `destructiveHint` | Présentes sur les 29 outils |
 
 ### Pourquoi un jeton statique et pas OAuth
 
@@ -63,7 +63,7 @@ La réponse doit contenir `"name":"eat-sleep-repeat"`. Attention : cette command
 4. URL : `https://<DOMAIN>/mcp` (sans `/sse` à la fin : une URL en `/sse` sélectionne l'ancien transport).
 5. Dans les paramètres avancés d'authentification, choisir l'authentification par **en-tête de requête** (Request headers / API key), pas OAuth.
 6. Nom de l'en-tête : `Authorization`. Valeur : `Bearer <MCP_TOKEN>`. La valeur est envoyée telle quelle : le mot `Bearer` suivi d'un espace est obligatoire.
-7. Enregistrer. claude.ai se connecte et liste les 27 outils.
+7. Enregistrer. claude.ai se connecte et liste les 29 outils.
 
 Si l'interface ne propose que OAuth : la fonction d'en-têtes statiques n'est pas (ou plus) disponible sur votre compte. Me le signaler : il faudra brancher un serveur d'autorisation OAuth (voir « Pourquoi un jeton statique »).
 

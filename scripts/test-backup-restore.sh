@@ -63,6 +63,8 @@ FINGERPRINT="SELECT string_agg(t || ':' || n || ':' || h, ' ' ORDER BY t) FROM (
   SELECT 'practices', count(*), md5(coalesce(string_agg(pr::text, '|' ORDER BY id), '')) FROM practices pr UNION ALL
   SELECT 'workouts', count(*), md5(coalesce(string_agg(w::text, '|' ORDER BY id), '')) FROM workouts w UNION ALL
   SELECT 'factors', count(*), md5(coalesce(string_agg(f::text, '|' ORDER BY id), '')) FROM daily_factors f UNION ALL
+  SELECT 'profile', count(*), md5(coalesce(string_agg(pf::text, '|' ORDER BY id), '')) FROM profile pf UNION ALL
+  SELECT 'energy', count(*), md5(coalesce(string_agg(de::text, '|' ORDER BY day), '')) FROM daily_energy de UNION ALL
   SELECT 'audit', count(*), md5(coalesce(string_agg(a::text, '|' ORDER BY id), '')) FROM audit_log a UNION ALL
   SELECT 'migrations', count(*), md5(coalesce(string_agg(s::text, '|' ORDER BY version), '')) FROM schema_migrations s
 ) z"

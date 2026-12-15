@@ -31,6 +31,7 @@ import { MealListQuery, createMeal, deleteMeal, getMeal, listMeals, updateMeal }
 import { RecipeSearch, createRecipe, deleteRecipe, getRecipe, listRecipes, searchRecipes, updateRecipe } from '../services/recipes.js';
 import { createPractice, deletePractice, listPractices, updatePractice } from '../services/practices.js';
 import { createActivity, deleteActivity, listActivities, updateActivity } from '../services/activities.js';
+import { ProfileFields, getNutrition, getProfile, setProfile } from '../services/nutrition.js';
 import { createWorkout, deleteWorkout, getWorkout, listWorkouts, updateWorkout } from '../services/workouts.js';
 import { GoogleSyncInput, getGoogleStatus, syncGoogleHealth } from '../google/sync.js';
 
@@ -116,6 +117,9 @@ export const routes: RouteDef[] = [
 
   // Vues et analyse --------------------------------------------------------------
   { method: 'get', path: '/days/:day', tag: 'analysis', summary: 'Vue complète d\'un jour (repas, totaux, facteurs, sport, nuit suivante, BiPAP, lune)', params: DayParam, handler: ({ params }) => getDay(params.day) },
+  { method: 'get', path: '/days/:day/nutrition', tag: 'analysis', summary: 'Bilan nutritionnel d\'un jour (quantités, cibles, pourcentages, manques)', params: DayParam, handler: ({ params }) => getNutrition(params.day) },
+  { method: 'get', path: '/profile', tag: 'profile', summary: 'Profil servant aux cibles nutritionnelles', handler: () => getProfile() },
+  { method: 'put', path: '/profile', tag: 'profile', summary: 'Mettre à jour le profil (seuls les champs envoyés changent)', body: ProfileFields, handler: ({ ctx, body }) => setProfile(ctx, body) },
   {
     method: 'get',
     path: '/export/daily',

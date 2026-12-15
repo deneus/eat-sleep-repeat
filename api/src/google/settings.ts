@@ -17,10 +17,13 @@ export interface GoogleSettings {
   syncIntervalMin: number;
 }
 
-/** Lecture seule : sommeil, et mesures (VFC, FC au repos, SpO2, respiration, température). */
+export const ACTIVITY_SCOPE = 'https://www.googleapis.com/auth/googlehealth.activity_and_fitness.readonly';
+
+/** Lecture seule : sommeil, mesures (VFC, FC au repos, SpO2, respiration, température), activité (calories dépensées). */
 export const GOOGLE_SCOPES = [
   'https://www.googleapis.com/auth/googlehealth.sleep.readonly',
   'https://www.googleapis.com/auth/googlehealth.health_metrics_and_measurements.readonly',
+  ACTIVITY_SCOPE,
 ] as const;
 
 let settings: GoogleSettings | null = null;

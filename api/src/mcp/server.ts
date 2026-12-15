@@ -29,6 +29,7 @@ import { upsertBipap, upsertFactors, upsertNight } from '../services/daily.js';
 import { MealListQuery, createMeal, deleteMeal, listMeals, updateMeal } from '../services/meals.js';
 import { RecipeSearch, createRecipe, getRecipe, searchRecipes, updateRecipe } from '../services/recipes.js';
 import { createPractice, deletePractice, updatePractice } from '../services/practices.js';
+import { ProfileFields, getNutrition, setProfile } from '../services/nutrition.js';
 import { createActivity, deleteActivity, updateActivity } from '../services/activities.js';
 import { createWorkout, deleteWorkout, updateWorkout } from '../services/workouts.js';
 import { addDays, daysBetween } from '../time.js';
@@ -121,7 +122,7 @@ export function buildMcpServer(actor: string): McpServer {
     {
       title: 'Enregistrer un repas',
       description:
-        "Enregistre un repas, une collation ou un goûter (meal_type snack). Mettre deviation=true pour un écart par rapport aux habitudes. Pour un plat habituel, utiliser la recette (recipe_id) plutôt qu'une estimation. Estimer chaque nutriment en fourchette {min, max, best} ; plus l'entrée est détaillée, plus la fourchette est étroite. Pour une portion de recette connue, passer recipe_id (voir search_recipes) et servings_eaten : les nutriments sont alors calculés depuis la recette. Renvoie le repas stocké avec son id.",
+        "Enregistre un repas, une collation ou un goûter (meal_type snack). Mettre deviation=true pour un écart par rapport aux habitudes. Pour un plat habituel, utiliser la recette (recipe_id) plutôt qu'une estimation. Estimer chaque nutriment en fourchette {min, max, best} ; plus l'entrée est détaillée, plus la fourchette est étroite. Estimer tous les nutriments possibles, vitamines et minéraux compris, pas seulement les macros : un nutriment absent reste « non estimé » dans get_nutrition. Ne laisser vide que ce qui est impossible à estimer. Pour une portion de recette connue, passer recipe_id (voir search_recipes) et servings_eaten : les nutriments sont alors calculés depuis la recette. Renvoie le repas stocké avec son id.",
       inputSchema: MealCreate,
       annotations: CREATE,
     },
@@ -352,11 +353,32 @@ export function buildMcpServer(actor: string): McpServer {
     (args) => run(() => getDay(args.day)),
   );
   server.registerTool(
+    'get_nutrition',
+    {
+      title: 'Bilan nutritionnel du jour',
+      description:
+        "Macros, vitamines et minéraux mangés un jour, avec cible et % journalier (protéines : 1 g par kg de poids). À utiliser quand Denis demande ce qu'il a mangé, ses macros ou ce qui lui manque. Répondre par : 1) un tableau Markdown Nutriment | Mangé | Cible | % du jour (macros, puis minéraux et vitamines, puis limits, où dépasser 100 % est défavorable), avec « au moins » devant les lignes partial ; 2) un court texte de 2 à 4 phrases : ce qui a manqué et 2 ou 3 aliments concrets à ajouter. Ne citer comme manque que gaps (certain=false : manque probable). not_estimated = inconnu, jamais un manque : le dire en une phrase. meals_not_logged non vide ou in_progress=true : bilan partiel, le dire en premier, demander si ces repas ont été sautés ou oubliés, et parler de « reste à couvrir », pas de manque. energy_basis = origine de la cible de kcal : measured = dépense réelle de la montre ce jour-là, measured_avg = moyenne des 14 derniers jours, estimated = formule (le préciser). Si profile_missing n'est pas vide, demander ces valeurs puis set_profile.",
+      inputSchema: z.strictObject({ day: Day }),
+      annotations: READ,
+    },
+    (args) => run(() => getNutrition(args.day)),
+  );
+  server.registerTool(
+    'set_profile',
+    {
+      title: 'Mettre à jour le profil',
+      description: 'Enregistre poids, taille, année de naissance, sexe ou cible de kcal de Denis, qui servent aux cibles de get_nutrition. Seuls les champs envoyés changent, null vide un champ. Uniquement des valeurs données par Denis.',
+      inputSchema: ProfileFields,
+      annotations: UPSERT,
+    },
+    (args) => run(() => setProfile(ctx('set_profile'), args)),
+  );
+  server.registerTool(
     'sync_google_health',
     {
       title: 'Synchroniser Google Health',
       description:
-        "Relit les dernières nuits dans Google Health et complète les nuits : coucher, lever, stades, éveils, VFC et entropie, FC au repos, SpO2, respiration, température. Ne touche jamais au score d'aptitude ni au score de sommeil affiché (à relever sur l'application). Le serveur le fait aussi automatiquement ; l'appeler le matin avant de relever le panel. Erreur 409 = autorisation Google à renouveler : le dire à Denis avec la commande indiquée.",
+        "Relit les dernières nuits dans Google Health et complète les nuits : coucher, lever, stades, éveils, VFC et entropie, FC au repos, SpO2, respiration, température ; lit aussi les calories dépensées par jour (calories.status=not_authorized : autorisation à refaire). Ne touche jamais au score d'aptitude ni au score de sommeil affiché (à relever sur l'application). Le serveur le fait aussi automatiquement ; l'appeler le matin avant de relever le panel. Erreur 409 = autorisation Google à renouveler : le dire à Denis avec la commande indiquée.",
       inputSchema: GoogleSyncInput,
       annotations: UPSERT,
     },
@@ -444,5 +466,6 @@ export const TOOL_NAMES = [
   'log_practice', 'update_practice', 'delete_practice',
   'log_activity', 'update_activity', 'delete_activity',
   'get_day', 'get_missing_data', 'export_daily', 'get_correlations', 'get_summary',
+  'get_nutrition', 'set_profile',
   'sync_google_health', 'get_google_health_status',
 ] as const;

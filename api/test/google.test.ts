@@ -6,10 +6,11 @@ import { scriptCtx } from '../src/audit.js';
 import { query } from '../src/db.js';
 import { decryptSecret, encryptSecret, parseTokenKey } from '../src/google/crypto.js';
 import { countFullAwakenings, foldStages, toNightPatches } from '../src/google/mapping.js';
-import { configureGoogle, type GoogleSettings } from '../src/google/settings.js';
+import { GOOGLE_SCOPES, configureGoogle, type GoogleSettings } from '../src/google/settings.js';
 import { getGoogleStatus, storeAuthorization, syncGoogleHealth } from '../src/google/sync.js';
 import { parseRedirect } from '../scripts/google-auth.js';
 import { getMissingData } from '../src/services/analysis.js';
+import { getNutrition } from '../src/services/nutrition.js';
 import { upsertNight } from '../src/services/daily.js';
 import { addDays, today } from '../src/time.js';
 import { auth, testApp } from './helpers.js';
@@ -180,10 +181,13 @@ interface Stub {
   tokenCalls: URLSearchParams[];
   dataCalls: URL[];
   refreshError: string | null;
+  scope: string;
+  calories: Record<string, unknown>[] | null;
+  calorieCalls: Record<string, any>[];
 }
 
 function startStub(): Promise<Stub> {
-  const stub = { points: {}, tokenCalls: [], dataCalls: [], refreshError: null } as unknown as Stub;
+  const stub = { points: {}, tokenCalls: [], dataCalls: [], refreshError: null, scope: 'x', calories: null, calorieCalls: [] } as unknown as Stub;
   stub.server = createServer((req, res) => {
     let body = '';
     req.on('data', (c) => (body += c));
@@ -198,7 +202,13 @@ function startStub(): Promise<Stub> {
           res.end(JSON.stringify({ error: stub.refreshError, error_description: 'Bad Request' }));
           return;
         }
-        res.end(JSON.stringify({ access_token: 'access-2', expires_in: 3599, refresh_token: 'refresh-rotated', scope: 'x' }));
+        res.end(JSON.stringify({ access_token: 'access-2', expires_in: 3599, refresh_token: 'refresh-rotated', scope: stub.scope }));
+        return;
+      }
+      if (url.pathname === '/v4/users/me/dataTypes/total-calories/dataPoints:dailyRollUp' && req.method === 'POST') {
+        stub.calorieCalls.push(JSON.parse(body));
+        res.statusCode = stub.calories ? 200 : 403;
+        res.end(JSON.stringify(stub.calories ? { rollupDataPoints: stub.calories } : { error: { status: 'PERMISSION_DENIED', message: 'scope' } }));
         return;
       }
       const m = url.pathname.match(/^\/v4\/users\/me\/dataTypes\/([a-z0-9-]+)\/dataPoints:reconcile$/);
@@ -244,6 +254,9 @@ describe('synchronisation Google Health', () => {
     stub.refreshError = null;
     stub.tokenCalls = [];
     stub.dataCalls = [];
+    stub.scope = 'x';
+    stub.calories = null;
+    stub.calorieCalls = [];
   });
 
   it('sans configuration : inerte, 503, et aucun avertissement', async () => {
@@ -351,6 +364,47 @@ describe('synchronisation Google Health', () => {
     const r = await syncGoogleHealth(ctx, { days: 3 });
     expect(r.nights_written).toBe(1);
     expect(stub.tokenCalls).toHaveLength(1);
+    expect((await getGoogleStatus()).status).toBe('ok');
+  });
+
+  it('calories : lues par jour, découpées par 14 jours, et utilisées comme cible', async () => {
+    configureGoogle(settingsFor(stub));
+    stub.points = {};
+    stub.scope = GOOGLE_SCOPES.join(' ');
+    const point = (day: string, kcalSum: unknown) => ({ civilStartTime: { date: ymd(day), time: {} }, civilEndTime: { date: ymd(addDays(day, 1)), time: {} }, totalCalories: { kcalSum } });
+    const yesterday = addDays(today(), -1);
+    stub.calories = [point(yesterday, 2460.779787), point(today(), '900.5'), { civilStartTime: { date: ymd('2026-01-01') } }];
+    await storeAuthorization({ access_token: 'access-1', refresh_token: 'refresh-1', expires_in: 0 });
+    const r = await syncGoogleHealth(ctx, { days: 20 });
+    expect(r.calories).toEqual({ status: 'ok', days: 2 });
+    expect(stub.calorieCalls.map((c) => [c.range.start.date, c.range.end.date])).toEqual([
+      [ymd(addDays(today(), -19)), ymd(addDays(today(), -5))],
+      [ymd(addDays(today(), -5)), ymd(addDays(today(), 1))],
+    ]);
+    const n = await getNutrition(yesterday);
+    expect(n).toMatchObject({ energy_basis: 'measured', burned_kcal: 2460.8, profile_missing: ['weight_kg', 'sex'] });
+    expect((await getNutrition(today())).energy_basis).toBeNull();
+    expect(await getGoogleStatus()).toMatchObject({ calories_authorized: true, calories_last_day: today() });
+    expect((await getGoogleStatus()).action).toBeUndefined();
+    // Une ligne de calories ne fait pas passer les facteurs du jour pour saisis.
+    expect((await getMissingData({ from: yesterday, to: yesterday })).days[0]!.missing).toContain('factors');
+  });
+
+  it("calories non autorisées ou en erreur : les nuits s'importent quand même", async () => {
+    configureGoogle(settingsFor(stub));
+    const wake = addDays(today(), -1);
+    stub.points = { sleep: [sleepPoint(wake)], ...dailyPoints(wake) };
+    await storeAuthorization({ access_token: 'access-1', refresh_token: 'refresh-1', expires_in: 0 });
+    const old = await syncGoogleHealth(ctx, { days: 3 });
+    expect(old).toMatchObject({ nights_written: 1, calories: { status: 'not_authorized' } });
+    expect(stub.calorieCalls).toHaveLength(0);
+    expect(await getGoogleStatus()).toMatchObject({ status: 'ok', calories_authorized: false });
+    expect((await getGoogleStatus()).action).toContain('google-auth.js');
+
+    stub.scope = GOOGLE_SCOPES.join(' ');
+    await storeAuthorization({ access_token: 'access-1', refresh_token: 'refresh-1', expires_in: 0 });
+    const refused = await syncGoogleHealth(ctx, { days: 3 });
+    expect(refused).toMatchObject({ nights_unchanged: 1, calories: { status: 'error', days: 0 } });
     expect((await getGoogleStatus()).status).toBe('ok');
   });
 

@@ -84,6 +84,24 @@ function instant(v: unknown): DateTime | undefined {
 }
 
 // ---------------------------------------------------------------------------
+// Calories dépensées
+// ---------------------------------------------------------------------------
+
+/**
+ * Points dailyRollUp de total-calories -> kcal par date locale. Format relevé sur des données réelles :
+ * {"civilStartTime":{"date":{...}},"totalCalories":{"kcalSum":2460.779787}}. Un jour sans montre n'a pas de valeur.
+ */
+export function toDailyCalories(points: Json[]): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const p of points) {
+    const day = isObj(p.civilStartTime) ? civilDate(p.civilStartTime.date) : undefined;
+    const kcal = isObj(p.totalCalories) ? inRange(num(p.totalCalories.kcalSum), 1, 20000) : undefined;
+    if (day && kcal !== undefined) out.set(day, round(kcal, 1));
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
 // Sommeil
 // ---------------------------------------------------------------------------
 

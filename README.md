@@ -5,7 +5,7 @@ Journal repas / sommeil.
 Backend auto-hébergé où Claude (depuis claude.ai) écrit et lit les repas, nutriments, nuits, sport, facteurs du jour et données BiPAP de Denis, pour chercher des corrélations entre alimentation et qualité de nuit.
 
 - **API REST** `/api/v1` : source de vérité, utilisable par des scripts d'import.
-- **Serveur MCP distant** `/mcp` (Streamable HTTP) : 27 outils pour claude.ai. Ajout du connecteur : voir [docs/CONNECTEUR.md](docs/CONNECTEUR.md).
+- **Serveur MCP distant** `/mcp` (Streamable HTTP) : 29 outils pour claude.ai. Ajout du connecteur : voir [docs/CONNECTEUR.md](docs/CONNECTEUR.md).
 - PostgreSQL 19, Node.js 26 LTS, TypeScript, SDK MCP officiel v2, sauvegardes quotidiennes chiffrées avec age. Le HTTPS est assuré par le nginx déjà installé sur l'hôte du VPS.
 
 ```
@@ -262,6 +262,8 @@ Préfixe `/api/v1`, JSON, `Authorization: Bearer <API_TOKEN>`, erreurs `applicat
 | GET, POST | `/activities` | Activités, `?from=&to=` |
 | PATCH, DELETE | `/activities/{id}` | |
 | GET | `/days/{day}` | Vue complète d'un jour |
+| GET | `/days/{day}/nutrition` | Bilan nutritionnel : quantités, cibles, %, manques |
+| GET, PUT | `/profile` | Poids, taille, année de naissance, sexe, cible de kcal |
 | GET | `/export/daily?from=&to=&format=csv\|json&nutrients=range\|best` | Une ligne par jour |
 | GET | `/stats/summary?from=&to=` | Jours complets, bonnes et mauvaises nuits, champs manquants |
 | GET | `/stats/correlations?target=readiness_score&from=&to=` | Spearman, `n`, IC 95 % |
@@ -275,6 +277,15 @@ Exemple :
 ```sh
 curl -s -H "Authorization: Bearer $API_TOKEN" "https://<domaine>/api/v1/export/daily?from=2026-11-01&to=2026-11-30&format=csv" -o novembre.csv
 ```
+
+### Bilan nutritionnel
+
+`GET /days/{day}/nutrition` (outil MCP `get_nutrition`) compare les totaux du jour à des cibles journalières.
+
+- **Protéines** : 1 g par kg de poids. **Autres cibles** : valeurs de référence EFSA pour adultes (rapport de synthèse 2017), limites OMS pour le sodium et les graisses saturées. Ce sont des repères de population, pas un avis médical.
+- **Énergie** (`energy_basis`) : cible choisie (`energy_target_kcal`), sinon calories réellement dépensées ce jour-là selon la montre (journée finie), sinon moyenne des 14 derniers jours mesurés (au moins 5), sinon estimation (Mifflin-St Jeor x 1,6). La dépense d'une montre reste une estimation. Sans profil complet, les cibles qui en dépendent valent `null`.
+- **Inconnu n'est pas un manque** : un nutriment jamais estimé va dans `not_estimated`, sans pourcentage. S'il n'est estimé que dans une partie des repas (`partial`), son total est un minimum et il n'entre pas dans `gaps`.
+- **Journée incomplète** : `meals_not_logged` liste les repas principaux sans saisie ; les pourcentages ne portent alors que sur ce qui est enregistré.
 
 ### Corrélations
 
@@ -304,7 +315,8 @@ Le serveur lit lui-même l'API Google Health v4, sans passer par le téléphone 
 - Jamais écrits par l'import : `readiness_score` et `sleep_score` (l'API ne les fournit pas), les notes, et tout champ que Google ne renvoie pas (une valeur absente n'efface pas une saisie). Une valeur renvoyée par Google remplace en revanche une saisie manuelle du même champ. Provenance : `source = import_health`, `field_times.<champ>.source = import`.
 - Le score estimé `sleep_score_estimated` se calcule dès que stades, `hrv_entropy` et `awake_count` sont là.
 - Une nuit "CLASSIC" (sans stades détaillés, montre mal portée) n'a ni stades ni éveils, donc pas de score estimé.
-- Lecture seule, deux autorisations : `googlehealth.sleep.readonly` et `googlehealth.health_metrics_and_measurements.readonly`, source limitée aux appareils portés (`google-wearables`).
+- **Calories dépensées** : `total-calories` (cumul par jour, 14 jours au plus par requête) va dans la table `daily_energy` et sert de cible d'énergie au bilan nutritionnel. Un échec ici n'empêche pas l'import des nuits. Une autorisation donnée avant cet ajout ne couvre pas l'activité : `calories_authorized: false` dans l'état, relancer l'étape 3 ci-dessous.
+- Lecture seule, trois autorisations : `googlehealth.sleep.readonly`, `googlehealth.health_metrics_and_measurements.readonly` et `googlehealth.activity_and_fitness.readonly`, source limitée aux appareils portés (`google-wearables`).
 
 **Mise en place (une fois) :**
 

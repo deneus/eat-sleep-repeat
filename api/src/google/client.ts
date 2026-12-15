@@ -4,6 +4,7 @@
  * requêtes HTTP ne justifient pas une dépendance de plus dans la chaîne d'approvisionnement.
  */
 import { createHash, randomBytes } from 'node:crypto';
+import { addDays } from '../time.js';
 import { GOOGLE_SCOPES, type GoogleSettings } from './settings.js';
 import { buildFilter, GOOGLE_TYPES, type GooglePoints, type GoogleType } from './mapping.js';
 
@@ -157,6 +158,30 @@ export async function fetchPoints(
     out.push(...envelopePoints(b, type));
     pageToken = typeof b.nextPageToken === 'string' && b.nextPageToken ? b.nextPageToken : undefined;
     if (!pageToken) break;
+  }
+  return out;
+}
+
+/** Google refuse plus de 14 jours par requête dailyRollUp pour total-calories. */
+const CALORIES_MAX_DAYS = 14;
+
+/** Total quotidien de calories dépensées, jours civils [from, toExclusive). */
+export async function fetchDailyCalories(s: GoogleSettings, accessToken: string, from: string, toExclusive: string): Promise<Record<string, unknown>[]> {
+  const civil = (day: string) => {
+    const [year, month, d] = day.split('-').map(Number);
+    return { date: { year, month, day: d } };
+  };
+  const out: Record<string, unknown>[] = [];
+  for (let start = from; start < toExclusive; start = addDays(start, CALORIES_MAX_DAYS)) {
+    const limit = addDays(start, CALORIES_MAX_DAYS);
+    const end = limit < toExclusive ? limit : toExclusive;
+    const { status, body } = await fetchJson(`${s.apiBaseUrl}/v4/users/me/dataTypes/total-calories/dataPoints:dailyRollUp`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ range: { start: civil(start), end: civil(end) }, windowSizeDays: 1, pageSize: CALORIES_MAX_DAYS, dataSourceFamily: WEARABLES }),
+    });
+    if (status !== 200) throw new GoogleApiError(status, `total-calories : ${safeDetail(body, 'réponse inattendue')}`);
+    out.push(...envelopePoints((body ?? {}) as Record<string, unknown>, 'total-calories'));
   }
   return out;
 }

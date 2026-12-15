@@ -8,10 +8,10 @@ import { query } from '../db.js';
 import { AppError } from '../errors.js';
 import { upsertNight } from '../services/daily.js';
 import { addDays, today } from '../time.js';
-import { GoogleApiError, GoogleReauthRequired, fetchAll, refreshAccessToken, type TokenResponse } from './client.js';
+import { GoogleApiError, GoogleReauthRequired, fetchAll, fetchDailyCalories, refreshAccessToken, type TokenResponse } from './client.js';
 import { decryptSecret, encryptSecret } from './crypto.js';
-import { toNightPatches, type GoogleNightPatch } from './mapping.js';
-import { getGoogleSettings, type GoogleSettings } from './settings.js';
+import { toDailyCalories, toNightPatches, type GoogleNightPatch } from './mapping.js';
+import { ACTIVITY_SCOPE, getGoogleSettings, type GoogleSettings } from './settings.js';
 
 interface AuthRow {
   refresh_token_enc: string | null;
@@ -34,11 +34,16 @@ async function loadAuth(): Promise<AuthRow | undefined> {
   return row;
 }
 
+/** Les autorisations accordées avant l'ajout des calories ne couvrent pas l'activité. */
+const hasActivityScope = (scope: string | null) => scope !== null && scope.split(/\s+/).includes(ACTIVITY_SCOPE);
+
 /** État de l'import, sans aucun jeton. */
 export async function getGoogleStatus() {
   const s = getGoogleSettings();
   const row = s ? await loadAuth() : undefined;
   const authorized = Boolean(row?.refresh_token_enc);
+  const calories = authorized ? hasActivityScope(row!.scope) : false;
+  const [energy] = s ? await query<{ day: string | null }>('SELECT max(day) AS day FROM daily_energy') : [];
   return {
     configured: Boolean(s),
     authorized,
@@ -50,7 +55,9 @@ export async function getGoogleStatus() {
     last_sync_nights: row?.last_sync_nights ?? null,
     sync_days: s?.syncDays ?? null,
     auto_sync_every_min: s?.syncIntervalMin || null,
-    ...(row?.status === 'reauth_required' || (s && !authorized) ? { action: REAUTH_HELP } : {}),
+    calories_authorized: calories,
+    calories_last_day: energy?.day ?? null,
+    ...(row?.status === 'reauth_required' || (s && !calories) ? { action: REAUTH_HELP } : {}),
   };
 }
 
@@ -109,6 +116,28 @@ export interface SyncResult {
   nights_unchanged: number;
   wake_dates: string[];
   errors: { wake_date: string; error: string }[];
+  /** Calories dépensées. Un échec ici n'empêche jamais l'import des nuits. */
+  calories: { status: 'ok' | 'not_authorized' | 'error'; days: number; error?: string; action?: string };
+}
+
+/** Calories dépensées par jour ; toute erreur est rendue dans le résultat, jamais levée. */
+async function syncCalories(s: GoogleSettings, from: string, toExclusive: string): Promise<SyncResult['calories']> {
+  try {
+    // Relu après le passage sur les nuits : jeton et autorisations à jour.
+    const row = (await loadAuth())!;
+    if (!hasActivityScope(row.scope)) return { status: 'not_authorized', days: 0, action: REAUTH_HELP };
+    const days = toDailyCalories(await fetchDailyCalories(s, await accessToken(s, row), from, toExclusive));
+    for (const [day, kcal] of days) {
+      await query(
+        `INSERT INTO daily_energy (day, burned_kcal, fetched_at) VALUES ($1, $2, now())
+         ON CONFLICT (day) DO UPDATE SET burned_kcal = EXCLUDED.burned_kcal, fetched_at = EXCLUDED.fetched_at`,
+        [day, kcal],
+      );
+    }
+    return { status: 'ok', days: days.size };
+  } catch (err) {
+    return { status: 'error', days: 0, error: (err as Error).message.slice(0, 300) };
+  }
 }
 
 let running: Promise<SyncResult> | null = null;
@@ -147,7 +176,7 @@ async function doSync(ctx: Ctx, input: unknown): Promise<SyncResult> {
         (n) => [String(n.wake_date), n],
       ),
     );
-    const result: SyncResult = { from, to, nights_written: 0, nights_unchanged: 0, wake_dates: [], errors: [] };
+    const result: SyncResult = { from, to, nights_written: 0, nights_unchanged: 0, wake_dates: [], errors: [], calories: { status: 'ok', days: 0 } };
     for (const [wake, patch] of [...patches].sort(([a], [b]) => a.localeCompare(b))) {
       if (wake < from || wake > to) continue;
       const changes = changedFields(patch, existing.get(wake));
@@ -163,6 +192,7 @@ async function doSync(ctx: Ctx, input: unknown): Promise<SyncResult> {
         result.errors.push({ wake_date: wake, error: (err as Error).message.slice(0, 300) });
       }
     }
+    result.calories = await syncCalories(s, from, addDays(to, 1));
     await query(
       `UPDATE google_auth SET status = $1, last_error = $2, last_sync_ok_at = now(), last_sync_nights = $3 WHERE id = 1`,
       [result.errors.length ? 'error' : 'ok', result.errors.length ? `${result.errors.length} nuit(s) refusée(s)` : null, result.nights_written],
@@ -211,7 +241,7 @@ export function startGoogleScheduler(log: (fields: Record<string, unknown>) => v
       // Pas d'autorisation, ou autorisation refusée par Google : inutile d'insister, l'état le signale.
       if (!row?.refresh_token_enc || row.status === 'reauth_required') return;
       const r = await syncGoogleHealth(SCHEDULER_CTX);
-      log({ msg: 'google sync', nights: r.nights_written, errors: r.errors.length });
+      log({ msg: 'google sync', nights: r.nights_written, errors: r.errors.length, calories: r.calories.status, ...(r.calories.error ? { calories_err: r.calories.error } : {}) });
     } catch (err) {
       log({ msg: 'google sync failed', err: (err as Error).message.slice(0, 300) });
     }
