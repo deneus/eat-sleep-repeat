@@ -50,7 +50,9 @@ fi
 
 # --pull rafraîchit les images de base. Pas de --no-cache : npm ci + build à chaque push
 # serait inutilement long.
-docker compose build --pull
+# MAJ_PAQUETS : sans lui, l'`apk upgrade` de l'app resterait en cache et un déploiement pourrait
+# remettre des paquets plus anciens que ceux posés par la reconstruction nocturne.
+MAJ_PAQUETS="$(date -u +%Y-%m-%dT%H%M)" docker compose build --pull
 
 # --wait attend que chaque service soit sain et échoue sinon. Les volumes nommés (pgdata) ne
 # sont pas touchés.
