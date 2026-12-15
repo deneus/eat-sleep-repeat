@@ -57,7 +57,10 @@ services:
     networks: [backend, edge]
 
   backup:
-    build: ./deploy/backup
+    build:
+      context: ./deploy/backup
+      args:
+        MAJ_PAQUETS: ${MAJ_PAQUETS:-}
     image: eat-sleep-repeat-backup:latest
     restart: unless-stopped
     environment:
