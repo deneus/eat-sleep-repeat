@@ -2,7 +2,7 @@ import type { Server } from 'node:http';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { query } from '../src/db.js';
-import { TOOL_NAMES } from '../src/mcp/server.js';
+import { MAX_GUIDANCE_CHARS, TOOL_NAMES } from '../src/mcp/server.js';
 import { addDays } from '../src/time.js';
 import { MCP_TOKEN, API_TOKEN, listen, r } from './helpers.js';
 
@@ -73,6 +73,16 @@ describe('MCP : outils', () => {
       if (t.name.startsWith('delete_')) expect(a.destructiveHint, t.name).toBe(true);
       if (isRead) expect(a.destructiveHint, t.name).toBe(false);
     }
+    await client.close();
+  });
+
+  it('garde les consignes et descriptions sous la limite de coupure des clients', async () => {
+    const client = await connect();
+    const instructions = client.getInstructions() ?? '';
+    expect(instructions).toContain('eat-sleep-repeat');
+    expect(instructions.length).toBeLessThanOrEqual(MAX_GUIDANCE_CHARS);
+    const { tools } = await client.listTools();
+    for (const t of tools) expect(t.description!.length, t.name).toBeLessThanOrEqual(MAX_GUIDANCE_CHARS);
     await client.close();
   });
 
